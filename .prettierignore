@@ -1,0 +1,9 @@
+dist/
+release/
+.tools/
+resources/
+package-lock.json
+test/fixtures/
+README.md
+THIRD-PARTY.md
+LICENSE

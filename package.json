@@ -12,12 +12,13 @@
     "chess.js": "^1.4.0"
   },
   "devDependencies": {
+    "chessground": "^9.2.1",
     "electron": "^45.8.2",
     "electron-builder": "^26.18.0",
     "esbuild": "^0.28.2",
     "playwright-core": "^1.66.1",
     "preact": "^11.3.0",
-    "chessground": "^9.2.1"
+    "prettier": "^3.10.3"
   },
   "scripts": {
     "engine": "node scripts/fetch-engine.mjs",

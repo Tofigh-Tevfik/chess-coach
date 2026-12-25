@@ -4,22 +4,38 @@ import os from 'node:os';
 
 export class Engine {
   constructor(path, { hash = 64, background = true } = {}) {
-    this.path = path; this.hash = hash; this.background = background;
-    this.queue = Promise.resolve(); this.proc = null; this.buf = ''; this.onLine = null;
+    this.path = path;
+    this.hash = hash;
+    this.background = background;
+    this.queue = Promise.resolve();
+    this.proc = null;
+    this.buf = '';
+    this.onLine = null;
   }
   async start() {
     if (this.proc) return;
     const p = spawn(this.path, [], { windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
-    this.proc = p; this.buf = '';
-    const died = () => { if (this.proc === p) this.proc = null; this.fail?.(new Error('engine stopped')); };
-    p.on('exit', died); p.on('error', died); p.stdin.on('error', () => {});
+    this.proc = p;
+    this.buf = '';
+    const died = () => {
+      if (this.proc === p) this.proc = null;
+      this.fail?.(new Error('engine stopped'));
+    };
+    p.on('exit', died);
+    p.on('error', died);
+    p.stdin.on('error', () => {});
     try {
-      os.setPriority(p.pid, this.background ? os.constants.priority.PRIORITY_LOW : os.constants.priority.PRIORITY_BELOW_NORMAL);
+      os.setPriority(
+        p.pid,
+        this.background ? os.constants.priority.PRIORITY_LOW : os.constants.priority.PRIORITY_BELOW_NORMAL,
+      );
     } catch {}
     p.stdout.on('data', (d) => {
-      this.buf += d; let i;
+      this.buf += d;
+      let i;
       while ((i = this.buf.indexOf('\n')) >= 0) {
-        const line = this.buf.slice(0, i).trim(); this.buf = this.buf.slice(i + 1);
+        const line = this.buf.slice(0, i).trim();
+        this.buf = this.buf.slice(i + 1);
         this.onLine?.(line);
       }
     });
@@ -28,13 +44,26 @@ export class Engine {
     this.send(`setoption name Hash value ${this.hash}`);
     await this.wait('isready', 'readyok');
   }
-  send(s) { this.proc?.stdin.write(s + '\n'); }
+  send(s) {
+    this.proc?.stdin.write(s + '\n');
+  }
   wait(cmd, token, each) {
     return new Promise((res, rej) => {
-      const done = (fn, v) => { this.onLine = null; this.fail = null; clearTimeout(t); fn(v); };
-      const t = setTimeout(() => { this.stop(); done(rej, new Error('engine timeout')); }, 120000);
+      const done = (fn, v) => {
+        this.onLine = null;
+        this.fail = null;
+        clearTimeout(t);
+        fn(v);
+      };
+      const t = setTimeout(() => {
+        this.stop();
+        done(rej, new Error('engine timeout'));
+      }, 120000);
       this.fail = (e) => done(rej, e);
-      this.onLine = (l) => { each?.(l); if (l.startsWith(token)) done(res, l); };
+      this.onLine = (l) => {
+        each?.(l);
+        if (l.startsWith(token)) done(res, l);
+      };
       this.send(cmd);
     });
   }
@@ -57,7 +86,13 @@ export class Engine {
     this.queue = job.catch(() => {});
     return job;
   }
-  stop() { const p = this.proc; this.proc = null; try { p?.kill(); } catch {} }
+  stop() {
+    const p = this.proc;
+    this.proc = null;
+    try {
+      p?.kill();
+    } catch {}
+  }
 }
 
 /** Expected score 0..100 for the side the score belongs to (Lichess' published formula). */
