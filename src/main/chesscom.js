@@ -2,13 +2,14 @@
 // The endpoint for games in progress (/games) is deliberately never used.
 import { Chess } from 'chess.js';
 const BASE = 'https://api.chess.com/pub/player/';
-export const USER_AGENT = 'ChessCoachDesktop/1.0 (personal training app; one request at a time)';
+export const USER_AGENT = 'ChessCoachDesktop/1.1 (personal training app; one request at a time)';
 export class ApiError extends Error {
   constructor(code, msg) {
     super(msg);
     this.code = code;
   }
 }
+const BUSY = 'chess.com is busy right now. Please wait a minute, then try again.';
 const DRAWS = new Set(['agreed', 'repetition', 'stalemate', 'insufficient', '50move', 'timevsinsufficient']);
 
 export class ChessCom {
@@ -24,8 +25,7 @@ export class ChessCom {
   /** Serial queue: one request at a time. Returns null when the server says nothing changed and notModifiedNull is set. */
   get(url, { notModifiedNull = false } = {}) {
     const job = this.q.then(async () => {
-      if (Date.now() < this.pauseUntil)
-        throw new ApiError('rate', 'chess.com asked us to slow down. Trying again in a minute.');
+      if (Date.now() < this.pauseUntil) throw new ApiError('rate', BUSY);
       const c = this.store.one('SELECT * FROM http WHERE url=?', url);
       const headers = { 'User-Agent': USER_AGENT, Accept: 'application/json' };
       if (c?.etag) headers['If-None-Match'] = c.etag;
@@ -45,7 +45,7 @@ export class ChessCom {
         throw new ApiError('notfound', 'chess.com has no player with that username. Check the spelling.');
       if (r.status === 429) {
         this.pauseUntil = Date.now() + 60000;
-        throw new ApiError('rate', 'chess.com is busy. Trying again in a minute.');
+        throw new ApiError('rate', BUSY);
       }
       if (r.status !== 200)
         throw new ApiError(
@@ -66,6 +66,15 @@ export class ChessCom {
     this.q = job.catch(() => {});
     return job;
   }
+  /** One month of finished games. A month that chess.com lists but cannot find is skipped, not treated as a wrong name. */
+  async month(url) {
+    try {
+      return await this.get(url, { notModifiedNull: true });
+    } catch (e) {
+      if (e.code === 'notfound') return null;
+      throw e;
+    }
+  }
   async player(name) {
     const u = BASE + encodeURIComponent(name.trim().toLowerCase());
     const p = await this.get(u),
@@ -76,16 +85,18 @@ export class ChessCom {
     return { username: p.username, shown: p.url?.split('/').pop() || p.username, ratings };
   }
   /** Fetches new finished games. First time: the last `want` games. Returns how many were added. */
-  async sync(username, { want = 50, onProgress } = {}) {
+  async sync(username, { want = 50, onProgress, alive = () => true } = {}) {
     const base = BASE + encodeURIComponent(username.toLowerCase());
     const { archives = [] } = await this.get(base + '/games/archives');
+    if (!alive()) return 0;
     const newest = this.store.one('SELECT MAX(end_time) t FROM games')?.t,
       first = !this.store.get('firstLoadDone');
     let added = 0;
     if (first) {
       const picked = [];
       for (const url of [...archives].reverse()) {
-        const m = await this.get(url, { notModifiedNull: true });
+        const m = await this.month(url);
+        if (!alive()) return 0;
         for (const g of (m?.games || []).reverse()) {
           const row = this.toRow(g, username);
           if (row) picked.push(row);
@@ -96,18 +107,30 @@ export class ChessCom {
       }
       added = this.insert(picked);
       this.store.set('cutoff', picked.length ? Math.min(...picked.map((p) => p.end_time)) : 0);
+      this.store.set('loadedAt', Math.floor(Date.now() / 1000));
       this.store.set('firstLoadDone', true);
     } else {
-      // Re-read from a month before the newest known game's month end, so late arrivals and time zones are covered.
-      const from = newest ? new Date((newest - 2 * 86400) * 1000) : new Date(0),
+      // Start two days before the newest known game, so late arrivals and time zones are covered.
+      const seenUpTo = Math.max(newest || 0, this.store.get('loadedAt', 0)),
+        from = new Date(Math.max(0, seenUpTo - 2 * 86400) * 1000),
         key = from.getUTCFullYear() * 12 + from.getUTCMonth();
       const cutoff = this.store.get('cutoff', 0);
       for (const url of archives) {
         const [y, mo] = url.split('/').slice(-2).map(Number);
         if (y * 12 + mo - 1 < key) continue;
-        const m = await this.get(url, { notModifiedNull: true });
+        const m = await this.month(url);
+        if (!alive()) return added;
         if (!m) continue;
-        added += this.insert(m.games.map((g) => this.toRow(g, username)).filter((r) => r && r.end_time >= cutoff));
+        const known = new Set(this.store.all('SELECT id FROM games WHERE end_time>=?', cutoff).map((r) => r.id));
+        const rows = [];
+        for (const g of m.games) {
+          if (g.end_time < cutoff || known.has(g.uuid || g.url)) continue; // parsing is slow, so only new games
+          const row = this.toRow(g, username);
+          if (row) rows.push(row);
+          if (rows.length % 20 === 19) await new Promise(setImmediate); // keep the window responsive
+        }
+        if (!alive()) return added;
+        added += this.insert(rows);
         if (m.__etag) this.store.run('INSERT OR REPLACE INTO http VALUES(?,?,?,?)', url, m.__etag, '', Date.now());
       }
     }

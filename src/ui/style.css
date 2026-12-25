@@ -142,6 +142,34 @@ input[type='number'] {
   flex-wrap: wrap;
   margin: 12px 0;
 }
+button svg {
+  display: block;
+}
+.ic {
+  padding: 8px 12px;
+}
+.playb {
+  min-width: 128px;
+}
+.steps button {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.bigicon {
+  display: inline-grid;
+  place-items: center;
+  width: 84px;
+  height: 84px;
+  border-radius: 50%;
+  background: var(--btn);
+  color: var(--acch);
+  margin-bottom: 14px;
+}
+.today {
+  margin: 0;
+  text-align: center;
+}
 .row.mid {
   justify-content: center;
 }
@@ -180,9 +208,15 @@ nav button {
   gap: 10px;
   padding: 10px 12px;
 }
-nav button span {
-  width: 20px;
-  text-align: center;
+nav button {
+  align-items: center;
+}
+nav button svg {
+  color: var(--dim);
+  flex: none;
+}
+nav button[aria-current] svg {
+  color: var(--acch);
 }
 nav button[aria-current] {
   background: var(--btn);
@@ -277,6 +311,11 @@ main {
   padding: 16px;
   border-radius: 14px;
   display: grid;
+}
+.page > .big {
+  position: sticky;
+  bottom: 14px;
+  z-index: 2;
 }
 .big small {
   font-weight: 400;
@@ -377,6 +416,18 @@ main {
 .sp {
   flex: 1;
 }
+.sbar > .name {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pick {
+  display: flex;
+  gap: 6px;
+}
 .steps {
   display: flex;
   gap: 4px;
@@ -419,7 +470,7 @@ main {
 }
 .split {
   display: grid;
-  grid-template-columns: minmax(0, min(100vh - 190px, 58%)) minmax(280px, 420px);
+  grid-template-columns: min(100vh - 190px, 58%) minmax(0, 420px);
   gap: 28px;
   justify-content: center;
   align-items: start;
@@ -441,6 +492,66 @@ main {
   height: 100%;
   border-radius: 6px;
   overflow: hidden;
+}
+/* Board colours */
+cg-board {
+  background: conic-gradient(var(--sqd) 25%, var(--sql) 0 50%, var(--sqd) 0 75%, var(--sql) 0) 0 0 / 25% 25%;
+  --sql: #f0dfc0;
+  --sqd: #b98a5e;
+}
+cg-board square.last-move {
+  background: rgb(222 196 40 / 0.5);
+}
+cg-board square.selected {
+  background: rgb(44 122 75 / 0.6);
+}
+cg-board square.move-dest {
+  background: radial-gradient(rgb(28 84 50 / 0.6) 21%, transparent 23%);
+}
+cg-board square.oc.move-dest {
+  background: radial-gradient(transparent 78%, rgb(28 84 50 / 0.55) 80%);
+}
+cg-board square.move-dest:hover {
+  background: rgb(44 122 75 / 0.45);
+}
+cg-board square.check {
+  background: radial-gradient(#e8281e 10%, rgb(214 30 20 / 0.75) 40%, transparent 82%);
+}
+/* Coordinates: numbers in the top left corner of the first column, letters in the bottom right corner of the last row */
+.cg-wrap coords {
+  font:
+    600 11px/1 'Segoe UI',
+    sans-serif;
+  opacity: 1;
+}
+.cg-wrap coords.ranks {
+  left: 3px;
+  top: 3px;
+}
+.cg-wrap coords.files {
+  left: -3px;
+  bottom: 3px;
+  height: auto;
+  text-transform: none;
+  text-align: right;
+}
+.cg-wrap coords coord {
+  flex: 1 1 0;
+}
+.cg-wrap coords.ranks coord {
+  transform: none;
+}
+.orientation-white .ranks :nth-child(even),
+.orientation-white .files :nth-child(even),
+.orientation-black .ranks :nth-child(odd),
+.orientation-black .files :nth-child(odd) {
+  color: #8a5a30;
+}
+.orientation-white .ranks :nth-child(odd),
+.orientation-white .files :nth-child(odd),
+.orientation-black .ranks :nth-child(even),
+.orientation-black .files :nth-child(even) {
+  color: #fdf3e2;
 }
 .promo {
   position: absolute;
@@ -492,7 +603,11 @@ main {
   padding: 10px 14px;
 }
 .moves2 b {
+  display: block;
   font-size: 22px;
+}
+.moves2 div > .dim {
+  font-size: 13.5px;
 }
 .lab {
   display: flex;
@@ -612,6 +727,10 @@ th {
 }
 td button {
   padding: 4px 12px;
+  white-space: nowrap;
+}
+td .link {
+  padding: 0;
 }
 .res {
   font-weight: 600;
@@ -692,6 +811,7 @@ details ul {
 }
 .chart {
   position: relative;
+  max-width: 860px;
 }
 .chart svg {
   width: 100%;
@@ -829,6 +949,39 @@ details ul {
   .steps button {
     font-size: 13px;
     padding: 6px;
+  }
+}
+@media (max-width: 1020px) {
+  .shell {
+    grid-template-columns: 164px 1fr;
+  }
+  nav {
+    padding: 14px 8px;
+  }
+  .page {
+    padding: 22px 24px;
+  }
+  .body {
+    padding: 16px;
+  }
+  .split {
+    grid-template-columns: min(100vh - 190px, 53%) minmax(0, 1fr);
+    gap: 20px;
+  }
+  .moves2 > div {
+    padding: 8px 12px;
+  }
+}
+@media (max-height: 720px) {
+  .page {
+    gap: 12px;
+    padding-top: 18px;
+  }
+  .task {
+    padding: 8px 12px;
+  }
+  .big {
+    padding: 10px;
   }
 }
 @media (prefers-reduced-motion: reduce) {

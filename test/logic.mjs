@@ -9,6 +9,8 @@ import { Store, dayKey, addDays } from '../src/main/store.js';
 import { buildTasks, Planner } from '../src/main/plan.js';
 import { lowClock } from '../src/main/analyzer.js';
 import { Openings } from '../src/main/openings.js';
+import { explain } from '../src/main/facts.js';
+import { ChessCom } from '../src/main/chesscom.js';
 const T = {};
 let mode = 'ok',
   months = {},
@@ -33,7 +35,8 @@ const fake = async (u, o) => {
     if (o.headers['If-None-Match'] === tag) return res(null, 304);
     return res({ games: months[u] }, 200, tag);
   }
-  return res({ username: 'tester', url: 'https://www.chess.com/member/Tester' });
+  const who = u.split('/').pop();
+  return res({ username: who, url: 'https://www.chess.com/member/' + (who === 'tester' ? 'Tester' : who) });
 };
 const now = Math.floor(Date.now() / 1000),
   M = (y, m) => `https://api.chess.com/pub/player/tester/games/${y}/${String(m).padStart(2, '0')}`;
@@ -125,12 +128,30 @@ const wait = async (s) => {
   assert.deepEqual(lowClock(row, 5), { left: 540, used: 520, low: false });
   assert.equal(lowClock({ ...row, clocks: JSON.stringify([500, 25, 400, 10]) }, 3).low, true);
   assert.equal(lowClock({ ...row, time_class: 'daily' }, 5), null);
-  // username switch wipes the old player's data
-  months = {};
-  await s.setup({ username: 'tester', minutes: 20 });
+  // Typing the same name again keeps everything; another player gets a separate file and switching back restores the first.
+  s.settings({ minutes: 45 });
+  await s.setup({ username: 'TESTER', minutes: 20 });
   await wait(s);
+  assert.equal(s.home().games.total, 52);
+  assert.equal(s.home().minutes, 20);
+  const held = months;
+  months = {};
+  await s.setup({ username: 'someoneelse', minutes: 30 });
+  await wait(s);
+  assert.equal(s.home().username, 'someoneelse');
   assert.equal(s.home().games.total, 0);
+  months = held;
+  // Switching while a download is running must not mix the two players' games.
+  const busy = s.check();
+  await s.setup({ username: 'tester', minutes: 20 });
+  await busy;
+  await wait(s);
+  assert.equal(s.home().games.total, 52);
+  const dir = s.dataDir;
   s.stop();
+  const again = new Service({ dataDir: dir, resDir: 'resources', fetch: fake });
+  assert.equal(again.home().games.total, 52, 'restart opens the last player');
+  again.stop();
 }
 {
   // planner: example from the brief, small budgets, easing after a break, no pile-up, streak
@@ -237,5 +258,182 @@ const wait = async (s) => {
       assert(l.worstLoss <= 6);
     }
   }
+}
+{
+  // damaged data: yesterday's copy comes back; without a copy the app still starts
+  const s = mk();
+  months = { [M(2026, 12)]: Array.from({ length: 12 }, (_, i) => game(now - 9 * 86400 + i)) };
+  await s.setup({ username: 'tester', minutes: 25 });
+  await wait(s);
+  const f = s.playerFile('tester'),
+    dir = s.dataDir,
+    open = () => new Service({ dataDir: dir, resDir: 'resources', fetch: fake });
+  s.stop();
+  fs.rmSync(f + '.bak', { force: true });
+  open().stop(); // makes today's copy
+  assert(fs.existsSync(f + '.bak'));
+  const smash = () => fs.writeFileSync(f, Buffer.alloc(40000, 7));
+  smash();
+  let r = open();
+  assert.equal(r.store.recovered, 'backup');
+  assert.equal(r.home().games.total, 12);
+  assert.equal(r.home().minutes, 25);
+  r.stop();
+  smash();
+  fs.writeFileSync(f + '.bak', 'junk');
+  r = open();
+  assert.equal(r.store.recovered, 'fresh');
+  assert.equal(r.home().username, 'tester');
+  assert(r.home().plan.tasks.length);
+  await r.check();
+  assert.equal(r.home().games.total, 12, 'games load again');
+  r.stop();
+  assert(
+    fs.readdirSync(path.dirname(f)).some((x) => x.includes('.damaged-')),
+    'the damaged file is kept',
+  );
+}
+{
+  // the 1.0 data file is adopted, and stored mistakes are explained again with the current wording
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ccl-')),
+    old = new Store(path.join(dir, 'coach.db'));
+  for (const [k, v] of Object.entries({
+    username: 'erik',
+    shown: 'erik',
+    minutes: 45,
+    theme: 'light',
+    rating: 900,
+    ratings: {},
+    firstLoadDone: true,
+  }))
+    old.set(k, v);
+  const line = (fen, ...san) => {
+    const c = new Chess(fen);
+    return san.map((x) => {
+      const m = c.move(x);
+      return { uci: m.from + m.to, san: m.san };
+    });
+  };
+  const fen = '4k3/8/8/8/4q3/8/8/R2K3N w - - 0 1';
+  old.run("INSERT INTO games(id,end_time,status,opp,color) VALUES('g',1,1,'x','w')");
+  old.run(
+    "INSERT INTO mistakes(id,game,ply,loss,tags,data) VALUES('g:4','g',40,30,'[]',?)",
+    JSON.stringify({
+      fen,
+      played: 'a1a2',
+      winBefore: 30,
+      winAfter: 5,
+      evalBefore: { cp: -300 },
+      evalAfter: { cp: 900 },
+      bestLine: line(fen, 'Nf2', 'Qd4+'),
+      playedLine: line(fen, 'Ra2', 'Qxh1+', 'Kc2', 'Kd7'),
+      why: ['old text'],
+      better: [],
+    }),
+  );
+  old.close();
+  const s = new Service({ dataDir: dir, resDir: 'resources', fetch: fake });
+  assert.equal(s.home().username, 'erik');
+  assert.equal(s.home().theme, 'light');
+  assert.equal(s.home().minutes, 45);
+  assert.match(s.mistakes({ game: 'g' })[0].why[0], /knight on h1 was already under attack without protection/);
+  assert(!fs.existsSync(path.join(dir, 'coach.db')));
+  s.stop();
+}
+{
+  // a blocked engine is reported once, blames no game, and recovers
+  const s = mk();
+  delete s.analyseLoop;
+  months = { [M(2026, 12)]: [game(now - 90000)] };
+  const good = s.bg.path;
+  s.bg.path = 'C:/nope/stockfish.exe';
+  await s.setup({ username: 'tester', minutes: 25 });
+  await wait(s);
+  while (s.analysing) await new Promise((r) => setTimeout(r, 20));
+  assert(s.home().engineError);
+  assert.equal(s.home().games.pending, 1);
+  s.bg.path = good;
+  s.opts = { quick: 2000, deep: 5000 };
+  await s.analyseLoop();
+  assert(!s.home().engineError);
+  assert.equal(s.home().games.analysed, 1);
+  s.stop();
+}
+{
+  // review shrinks to what is left instead of blocking the day; games found the next day still count for their day
+  const st = new Store(),
+    P = new Planner(st),
+    D = (d, h = 12) => new Date(2026, 5, d, h).getTime();
+  st.set('minutes', 60);
+  st.set('firstLoadDone', true);
+  assert(!P.today(D(1)).tasks.some((t) => t.type === 'review'), 'nothing to review, no such task');
+  st.run("INSERT INTO mistakes(id,game,ply,loss,tags,data) VALUES('a','g',1,9,'[]','{}'),('b','g',3,9,'[]','{}')");
+  assert.equal(P.today(D(1)).tasks.find((t) => t.type === 'review').target, 2);
+  st.run("UPDATE mistakes SET seen=1 WHERE id='a'");
+  P.progress('review', 1, D(1));
+  assert.equal(P.today(D(1)).tasks.find((t) => t.type === 'review').target, 2);
+  assert.equal(P.streak(D(1)), 0);
+  st.run('UPDATE mistakes SET seen=1');
+  P.progress('review', 1, D(1));
+  assert.equal(P.today(D(1)).tasks.find((t) => t.type === 'review').done, 2);
+  assert.equal(P.streak(D(1)), 1);
+  P.today(D(2));
+  assert.equal(P.streak(D(3)), 0);
+  for (const h of [20, 21])
+    st.run('INSERT INTO games(id,end_time,status,color,result) VALUES(?,?,1,?,?)', 'n' + h, D(2, h) / 1000, 'w', 'win');
+  P.recount(D(3));
+  assert.equal(P.streak(D(3)), 2, 'yesterday counts once its games arrive');
+}
+{
+  // drilling the same line again on the same day does not stretch its interval
+  const st = new Store();
+  for (let i = 0; i < 5; i++) st.srsAnswer('drill', 'x', true, '2026-01-01');
+  assert.equal(st.one("SELECT box FROM srs WHERE ref='x'").box, 0);
+  st.srsAnswer('drill', 'x', true, '2026-01-02');
+  assert.deepEqual({ ...st.one("SELECT box, due FROM srs WHERE ref='x'") }, { box: 1, due: '2026-01-05' });
+}
+{
+  // draw by repetition while winning is found and described
+  const c = new Chess();
+  for (const m of ['Nf3', 'Nf6', 'Ng1', 'Ng8', 'Nf3', 'Nf6', 'Ng1', 'Ng8']) c.move(m);
+  assert(c.isThreefoldRepetition());
+  const x = explain({
+    fen: 'k7/8/8/8/8/8/8/KQ6 w - - 9 60',
+    ply: 118,
+    playedUci: 'b1b2',
+    before: [{ cp: 900, pv: ['b1b6'] }],
+    after: [{ cp: 0, pv: [] }],
+    winBefore: 97,
+    winAfter: 50,
+    drawn: 'repetition',
+  });
+  assert.match(x.why[0], /third time/);
+}
+{
+  // a skipped step stays skipped when the minutes change
+  const st = new Store(),
+    P = new Planner(st);
+  st.set('minutes', 60);
+  P.today();
+  P.skip('opening');
+  P.refresh();
+  assert(P.today().tasks.find((t) => t.type === 'opening').skipped);
+}
+{
+  // a month that chess.com lists but cannot find must not be reported as a wrong username
+  const st = new Store(),
+    ok = (b) => new Response(JSON.stringify(b), { status: 200 }),
+    base = 'https://api.chess.com/pub/player/x/games/';
+  const cc = new ChessCom(
+    st,
+    async (u) =>
+      u.endsWith('/archives')
+        ? ok({ archives: [base + '2026/01', base + '2026/02'] })
+        : new Response('', { status: 404 }),
+    0,
+  );
+  assert.equal(await cc.sync('x'), 0);
+  assert(st.get('firstLoadDone'));
+  assert.equal(await cc.sync('x'), 0);
 }
 console.log('LOGIC OK');

@@ -47,4 +47,37 @@ const x = explain({
 });
 assert.deepEqual(x.better, ['Ra8# is checkmate.']);
 assert(x.tags.includes('missed_mate'));
+// A trade is not a hanging piece: knight takes knight, queen takes back, then the rook falls
+const ex = (fen, played, before, after, extra = {}) =>
+  explain({
+    fen,
+    ply: 30,
+    playedUci: played,
+    before: [{ cp: 0, pv: before }],
+    after: [{ cp: 500, pv: after }],
+    winBefore: 50,
+    winAfter: 14,
+    ...extra,
+  });
+let y = ex(
+  'r2qk2r/ppp2ppp/2nbpnb1/3pN3/3P4/PP1BP3/1BP2PPP/RN1QK2R b KQkq - 4 8',
+  'c6e5',
+  ['e8g8', 'e1g1', 'a7a6'],
+  ['d4e5', 'e8g8', 'e5d6', 'c7d6', 'e1g1', 'a7a6'],
+);
+assert(!/you moved to e5/.test(y.why.join()), y.why.join());
+assert.match(y.why[0], /It allows dxe5: the pawn attacks your .* \(a fork\)/);
+// A promoted piece that is taken back counts as a pawn
+l = replay('5r2/2P2k2/8/8/8/8/6K1/2R5 w - - 0 40', ['c7c8q', 'f8c8', 'c1c8']);
+let w = material(l, 'w');
+assert.deepEqual([w.net, w.won, w.lost], [4, ['r'], ['p']]);
+// The claim follows the whole line when later moves give the material back
+l = replay('4k3/8/8/3p4/8/2N5/3r4/4K3 b - - 0 1', ['d2c2', 'c3d5', 'c2h2', 'd5b4', 'h2h4', 'b4d3']);
+assert.equal(material(l, 'w').net, 1);
+// A line that stops in the middle of an exchange says nothing
+l = replay('3r2k1/8/8/3p4/8/8/3R4/3R2K1 w - - 0 1', ['d2d5']);
+assert.equal(material(l, 'w').settled, false);
+// Forced mate is answered by "prevents", and equal percentages are not called a drop
+y = ex('6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 30', 'a1b1', ['a1a8'], ['g7g6'], { winBefore: 100, winAfter: 99.8 });
+assert(!/drop/.test(y.verdict), y.verdict);
 console.log('facts OK');

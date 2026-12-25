@@ -1,4 +1,5 @@
 // Application logic, independent of Electron so it can be tested on its own.
+import fs from 'node:fs';
 import path from 'node:path';
 import { Chess } from 'chess.js';
 import { Store, dayKey, addDays } from './store.js';
@@ -6,13 +7,19 @@ import { ChessCom, ApiError } from './chesscom.js';
 import { Engine, winPct } from './engine.js';
 import { analyseGame, terminal } from './analyzer.js';
 import { Openings, recommend, myOpenings, nextDrill } from './openings.js';
-import { Puzzles, weaknesses } from './puzzles.js';
+import { Puzzles } from './puzzles.js';
 import { Planner } from './plan.js';
-import { toMove } from './facts.js';
+import { toMove, reexplain, EXPLAIN_VERSION } from './facts.js';
+import { AppFile } from './appfile.js';
 
 export class Service {
   constructor({ dataDir, resDir, fetch, emit = () => {}, analyse = {} }) {
-    this.store = new Store(path.join(dataDir, 'coach.db'));
+    this.dataDir = dataDir;
+    this.app = new AppFile(dataDir);
+    this.adoptOldFile();
+    const player = this.app.get('player');
+    this.store = new Store(player ? this.playerFile(player) : ':memory:');
+    if (player && !this.store.get('username')) this.setPlayer({ username: player, shown: player, ratings: {} });
     this.fetch = fetch;
     this.emit = emit;
     this.opts = analyse;
@@ -26,6 +33,52 @@ export class Service {
     this.sync = { state: 'idle', last: this.store.get('lastSync'), error: null };
     this.gen = 0;
     this.analysing = false;
+    this.engineError = false;
+    this.opened();
+  }
+  playerFile(name) {
+    const dir = path.join(this.dataDir, 'players');
+    fs.mkdirSync(dir, { recursive: true });
+    return path.join(dir, `player-${name.toLowerCase().replace(/[^a-z0-9_-]/g, '_')}.db`);
+  }
+  /** Version 1.0 kept everything in one file; move it to the player it belongs to. */
+  adoptOldFile() {
+    const old = path.join(this.dataDir, 'coach.db');
+    if (this.app.get('player') || !fs.existsSync(old)) return;
+    try {
+      const s = new Store(old),
+        name = s.get('username'),
+        theme = s.get('theme');
+      s.close();
+      fs.rmSync(old + '.bak', { force: true });
+      if (theme) this.app.set('theme', theme);
+      if (!name) return ['', '-wal', '-shm'].forEach((x) => fs.rmSync(old + x, { force: true })); // never set up
+      const to = this.playerFile(name);
+      if (!fs.existsSync(to)) fs.renameSync(old, to);
+      this.app.set('player', name);
+    } catch (e) {
+      console.error('old data', e.message);
+    }
+  }
+  /** Housekeeping whenever a player's data is opened. */
+  opened() {
+    const s = this.store;
+    if (!s.get('username')) return;
+    s.run('UPDATE games SET status=0 WHERE status=2'); // give failed games another chance
+    if (s.get('explained') === EXPLAIN_VERSION) return;
+    s.tx(() => {
+      for (const m of s.all('SELECT id, ply, data FROM mistakes')) {
+        const d = JSON.parse(m.data),
+          { tags, ...x } = reexplain(d, m.ply);
+        s.run(
+          'UPDATE mistakes SET tags=?, data=? WHERE id=?',
+          JSON.stringify(tags),
+          JSON.stringify({ ...d, ...x }),
+          m.id,
+        );
+      }
+      s.set('explained', EXPLAIN_VERSION);
+    });
   }
   start() {
     if (this.store.get('username')) {
@@ -38,12 +91,10 @@ export class Service {
     this.gen++;
     this.closed = true;
     clearInterval(this.timer);
+    clearTimeout(this.retry);
     this.bg.stop();
     this.fg.stop();
-    setTimeout(() => {}, 0);
-    try {
-      this.store.close();
-    } catch {}
+    this.store.close();
   }
   changed() {
     if (!this.closed) this.emit('changed');
@@ -57,12 +108,19 @@ export class Service {
     if (!/^[A-Za-z0-9_-]{2,30}$/.test(name))
       throw new ApiError('invalid', 'A chess.com username only has letters, numbers, - and _. Please check it.');
     const p = await this.cc.player(name);
-    this.gen++;
-    this.store.clearPlayer();
+    if (this.store.get('username')?.toLowerCase() !== p.username.toLowerCase()) {
+      this.gen++; // anything still running belongs to the previous player
+      this.bg.stop();
+      this.store.open(this.playerFile(p.username));
+      this.app.set('player', p.username);
+      this.sync = { state: 'idle', last: this.store.get('lastSync'), error: null };
+    }
     this.store.set('minutes', clampMin(minutes));
     this.setPlayer(p);
-    this.store.set('startedOn', dayKey());
+    this.opened();
+    this.planner.refresh();
     this.check();
+    this.analyseLoop();
     return this.home();
   }
   setPlayer(p) {
@@ -83,7 +141,7 @@ export class Service {
       this.store.set('minutes', clampMin(s.minutes));
       this.planner.refresh();
     }
-    if (s.theme) this.store.set('theme', s.theme);
+    if (s.theme) this.app.set('theme', s.theme);
     if (s.opening) {
       this.store.set('chosen', { ...this.store.get('chosen', {}), ...s.opening });
     }
@@ -94,6 +152,7 @@ export class Service {
   // ---- chess.com ----
   check() {
     if (this.checking) return this.checking;
+    clearTimeout(this.retry);
     const gen = this.gen;
     this.checking = (async () => {
       this.sync = { ...this.sync, state: 'loading', error: null, count: 0 };
@@ -101,22 +160,31 @@ export class Service {
       try {
         const u = this.store.get('username'),
           firstTime = !this.store.get('firstLoadDone');
+        const today = this.planner.startOf(dayKey()),
+          earlier = () => this.store.one('SELECT COUNT(*) n FROM games WHERE end_time<?', today).n,
+          had = earlier();
         const added = await this.cc.sync(u, {
+          alive: () => gen === this.gen && !this.closed,
           onProgress: (n) => {
             this.sync.count = n;
             this.changed();
           },
         });
-        if (gen !== this.gen) return;
+        if (gen !== this.gen || this.closed) return;
         for (const g of this.store.all('SELECT id, start_fen, moves FROM games WHERE opening IS NULL')) {
           const o = this.op.identify(g.start_fen, g.moves);
           this.store.run('UPDATE games SET opening=?, eco=? WHERE id=?', o.name, o.eco, g.id);
         }
+        if (added) this.planner.recount();
+        // Today's plan looks at earlier results, so build it again if some of those only arrived now.
+        if (firstTime || earlier() > had) this.planner.refresh();
         if (firstTime || added || !this.store.get('ratings')) {
-          this.setPlayer(await this.cc.player(u));
-          if (firstTime) this.planner.refresh();
+          const p = await this.cc.player(u);
+          if (gen !== this.gen || this.closed) return;
+          this.setPlayer(p);
         }
         this.store.set('lastSync', Date.now());
+        this.store.backup(); // does nothing if the last copy is less than a day old
         this.sync = { state: 'idle', last: Date.now(), error: null, added };
       } catch (e) {
         if (gen === this.gen && !this.closed)
@@ -126,12 +194,17 @@ export class Service {
             error: {
               code: e.code || 'server',
               message:
-                e instanceof ApiError ? e.message : 'Something went wrong while loading games. It will try again soon.',
+                e.code === 'notfound'
+                  ? `chess.com can't find "${this.store.get('shown')}" any more. If you changed your username, update it in Settings.`
+                  : e instanceof ApiError
+                    ? e.message
+                    : 'Something went wrong while loading games. It will try again soon.',
             },
           };
         if (!(e instanceof ApiError)) console.error(e);
       } finally {
         this.checking = null;
+        if (this.sync.error?.code === 'rate' && !this.closed) this.retry = setTimeout(() => this.check(), 65e3);
         if (gen !== this.gen && !this.closed) this.check();
         else if (!this.closed) {
           this.changed();
@@ -156,9 +229,16 @@ export class Service {
         try {
           r = await analyseGame(this.bg, g, { ...this.opts, shouldStop: () => this.closed || gen !== this.gen });
           fails = 0;
+          this.engineError = false;
         } catch (e) {
           if (this.closed || gen !== this.gen) continue;
           console.error('analysis', e.message);
+          if (e.code === 'start') {
+            this.engineError = true; // tried again at the next check
+            this.changed();
+            break;
+          }
+          if (e.code === 'slow') continue; // the PC is busy, which is not the game's fault
           if (++fails >= 2) {
             this.store.run('UPDATE games SET status=2 WHERE id=?', g.id);
             fails = 0;
@@ -200,12 +280,12 @@ export class Service {
   // ---- screens ----
   home() {
     const s = this.store;
-    if (!s.get('username')) return { setup: true, theme: s.get('theme', 'dark') };
+    if (!s.get('username')) return { setup: true, theme: this.app.get('theme', 'dark') };
     const c = s.one('SELECT COUNT(*) n, SUM(status=1) a, SUM(status=0) p FROM games');
     return {
-      theme: s.get('theme', 'dark'),
+      theme: this.app.get('theme', 'dark'),
       username: s.get('shown'),
-      minutes: s.get('minutes'),
+      minutes: s.get('minutes', 30),
       rating: s.get('unrated') ? null : s.get('rating'),
       ratingClass: s.get('mainClass'),
       sync: this.sync,
@@ -215,6 +295,21 @@ export class Service {
       streak: this.planner.streak(),
       toReview: s.one('SELECT COUNT(*) n FROM mistakes WHERE seen=0').n,
       puzzleLevel: this.pz.level(),
+      engineError: this.engineError,
+      recovered: s.recovered,
+      didToday: this.didToday(),
+    };
+  }
+  didToday() {
+    const day = dayKey(),
+      s = this.store,
+      a = s.one("SELECT COUNT(*) n, SUM(ok) ok FROM attempts WHERE day=? AND kind IN ('puzzle','mine')", day);
+    return {
+      reviewed: s.one('SELECT COUNT(*) n FROM mistakes WHERE seen_day=?', day).n,
+      puzzles: a.n,
+      solved: a.ok || 0,
+      lines: s.one("SELECT COUNT(DISTINCT ref) n FROM attempts WHERE day=? AND kind='drill'", day).n,
+      games: this.planner.gamesOn(day),
     };
   }
   games() {
@@ -266,7 +361,12 @@ export class Service {
     }
     if (uci === d.best || d.okMoves.includes(uci)) return { ok: true, best: uci === d.best, san: mv.san };
     if (uci === d.played) return { ok: false, same: true, san: mv.san };
-    const ev = terminal(c.fen()) || (await this.fg.analyse(c.fen(), { nodes: 300000 }))[0];
+    let ev = terminal(c.fen());
+    try {
+      ev ||= (await this.fg.analyse(c.fen(), { nodes: 300000 }))[0];
+    } catch {
+      throw new ApiError('engine', 'Stockfish could not check this move. Try it once more, or press "Show me".');
+    }
     const w = 100 - winPct(ev);
     const mateNeeded = d.evalBefore.mate > 0 && d.evalBefore.mate <= 2;
     return { ok: d.winBefore - w <= 4 && (!mateNeeded || ev.mate <= 0), san: mv.san, better: w > d.winAfter + 4 };
@@ -310,7 +410,10 @@ export class Service {
     };
   }
   nextDrill({ skip = [], rep, id } = {}) {
-    if (id) return { ...this.op.line(id), mode: 'extra' };
+    if (id) {
+      const known = this.store.one("SELECT 1 x FROM srs WHERE kind='drill' AND ref=?", id);
+      return { ...this.op.line(id), mode: known ? 'extra' : 'learn' };
+    }
     let recs = recommend(this.store, this.op, this.store.get('rating', 800), this.store.get('chosen', {}));
     if (rep) recs = recs.filter((r) => r.id === rep);
     return nextDrill(this.store, this.op, recs, dayKey(), skip);
@@ -368,7 +471,7 @@ export class Service {
       .all('SELECT end_time t, my_rating r FROM games WHERE time_class=? AND rated=1 ORDER BY end_time', cls || '')
       .map((x) => ({ t: x.t * 1000, r: x.r }));
     const weeks = Array.from({ length: 6 }, (_, i) => addDays(weekOf(today), -7 * (5 - i))),
-      wk = weeks.map((w) => ({ week: w, tries: 0, ok: 0, games: 0, wins: 0, mistakes: 0 }));
+      wk = weeks.map((w) => ({ week: w, tries: 0, ok: 0, games: 0, wins: 0 }));
     for (const a of s.all("SELECT day, ok FROM attempts WHERE kind IN ('puzzle','mine') AND day>=?", weeks[0])) {
       const w = wk.find((x) => x.week === weekOf(a.day));
       if (w) {
@@ -383,8 +486,6 @@ export class Service {
         if (g.result === 'win') w.wins++;
       }
     }
-    const ms = s.all('SELECT m.tags, g.end_time FROM mistakes m JOIN games g ON g.id=m.game ORDER BY g.end_time DESC'),
-      an = s.all('SELECT id FROM games WHERE status=1 ORDER BY end_time DESC').length;
     const GROUPS = [
       ['Hanging pieces', ['hanging']],
       ['Other lost material', ['material']],
@@ -411,18 +512,8 @@ export class Service {
       older: older.size === 20 ? cnt(older, keys) : null,
     }));
     const days = Array.from({ length: 28 }, (_, i) => {
-      const d = addDays(today, i - 27),
-        p = this.planner.load(d);
-      return {
-        day: d,
-        state: !p
-          ? 'none'
-          : p.tasks.every((t) => t.done >= t.target || t.skipped) && this.planner.active(p)
-            ? 'full'
-            : this.planner.active(p)
-              ? 'some'
-              : 'none',
-      };
+      const d = addDays(today, i - 27);
+      return { day: d, state: this.planner.state(d) };
     });
     return {
       rating,
@@ -430,13 +521,10 @@ export class Service {
       weeks: wk,
       patterns,
       recentGames: recentIds.size,
-      analysed: an,
-      totalMistakes: ms.length,
       streak: this.planner.streak(),
       puzzleLevel: this.pz.level(),
       days,
       repeats: s.one("SELECT COUNT(*) n FROM srs WHERE kind IN ('puzzle','mine')").n,
-      weak: weaknesses(s).slice(0, 3),
     };
   }
 }

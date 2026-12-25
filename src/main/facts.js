@@ -36,36 +36,56 @@ export function replay(fen, uci, max = 12) {
 }
 const gainOf = (m) => (m.captured ? VAL[m.captured] : 0) + (m.promotion ? VAL[m.promotion] - 1 : 0);
 
-/** Material change for `color` once the first run of captures in the line has settled. */
+/**
+ * Material change for `color` once the first run of captures in the line has settled.
+ * `settled` is false when the line stops in the middle of an exchange, so nothing can be said about it.
+ */
 export function material(line, color) {
-  let bal = 0,
-    last = { net: 0, end: 0 },
-    seen = false;
+  const at = (end, net) => ({
+    net,
+    end,
+    settled: true,
+    won: caps(line, end, color),
+    lost: caps(line, end, other(color)),
+  });
   const quiet = (x) => !gainOf(x) && !x.check;
+  let bal = 0,
+    seen = false,
+    first = null,
+    final = null;
   for (let i = 0; i < line.length; i++) {
-    const m = line[i];
+    const m = line[i],
+      n = line[i + 1];
     bal += (m.color === color ? 1 : -1) * gainOf(m);
     if (gainOf(m)) seen = true;
-    const n = line[i + 1];
-    if (m.mate) return { net: bal, end: i + 1, won: caps(line, i + 1, color), lost: caps(line, i + 1, other(color)) };
+    if (m.mate) return at(i + 1, bal);
     if (!n) {
       // The line stops here: only trust it if the last capture cannot simply be taken back.
-      if (!gainOf(m) || !new Chess(m.fen).attackers(m.to, other(m.color)).length) last = { net: bal, end: i + 1 };
-      break;
-    }
-    // Settled = both sides have made a quiet move (no capture, no check), so no recapture is being delayed.
-    if (i >= 1 && quiet(m) && quiet(n)) {
-      last = { net: bal, end: i + 1 };
-      if (seen) break;
+      if (!gainOf(m) || !new Chess(m.fen).attackers(m.to, other(m.color)).length) final = [i + 1, bal];
+    } else if (i >= 1 && quiet(m) && quiet(n)) {
+      // Both sides have made a quiet move (no capture, no check), so no recapture is being delayed.
+      final = [i + 1, bal];
+      if (seen) first ||= final;
     }
   }
-  return { ...last, won: caps(line, last.end, color), lost: caps(line, last.end, other(color)) };
+  if (!final) return { net: 0, end: 0, settled: false, won: [], lost: [] };
+  // If the rest of the line changes the picture, describe the whole line instead of its first part.
+  if (first && Math.abs(first[1] - final[1]) <= 1 && Math.sign(first[1]) === Math.sign(final[1])) return at(...first);
+  return at(...final);
 }
-const caps = (line, end, by) =>
-  line
-    .slice(0, end)
-    .filter((m) => m.color === by && m.captured)
-    .map((m) => m.captured);
+/** Pieces captured by one side. A promoted piece counts as the pawn it came from. */
+function caps(line, end, by) {
+  const born = new Set(),
+    out = [];
+  for (const m of line.slice(0, end)) {
+    if (m.captured) {
+      if (m.color === by) out.push(born.has(m.capSq) ? 'p' : m.captured);
+      born.delete(m.capSq);
+    }
+    if (born.delete(m.from) || m.promotion) born.add(m.to);
+  }
+  return out;
+}
 export function listPieces(a) {
   const cnt = {};
   [...a].sort((x, y) => VAL[y] - VAL[x]).forEach((p) => (cnt[p] = (cnt[p] || 0) + 1));
@@ -174,17 +194,116 @@ const net = (x) => {
     won = [];
   for (const p of x.won) {
     const i = lost.indexOf(p);
-    i >= 0 ? lost.splice(i, 1) : won.push(p);
+    if (i >= 0) lost.splice(i, 1);
+    else won.push(p);
   }
   return { lost, won };
 };
+const swapText = (got, given) => `${listPieces(got)}${given.length ? ` for ${listPieces(given)}` : ''}`;
 const settledText = (x) => {
   const n = net(x);
-  return n.lost.length ? `you lose ${listPieces(n.lost)}${n.won.length ? ` and get ${listPieces(n.won)}` : ''}` : '';
+  return n.lost.length ? `you lose ${swapText(n.lost, n.won)}` : '';
 };
+const promotionIn = (line, end, color) => line.slice(0, end).find((m) => m.promotion && m.color === color);
+
+/** Squares strictly between two squares on a line or diagonal, else []. */
+function between(a, b) {
+  const df = b.charCodeAt(0) - a.charCodeAt(0),
+    dr = b[1] - a[1];
+  if (df && dr && Math.abs(df) !== Math.abs(dr)) return [];
+  const n = Math.max(Math.abs(df), Math.abs(dr)),
+    out = [];
+  for (let i = 1; i < n; i++) out.push(String.fromCharCode(a.charCodeAt(0) + (df / n) * i) + (+a[1] + (dr / n) * i));
+  return out;
+}
+
+/** Says why the opponent's capture works. Each branch is a fact about the board before and after the move played. */
+function captureReason(startFen, played, reply, me) {
+  const before = new Chess(startFen),
+    after = new Chess(reply.before),
+    sq = reply.capSq,
+    piece = NAME[reply.captured],
+    foe = other(me);
+  // Taking something of the same value first makes it a trade, not a loss.
+  if (sq === played.to && played.captured && VAL[played.captured] >= VAL[reply.captured]) return null;
+  const guards = after.attackers(sq, me).length,
+    cheaper = VAL[reply.piece] < VAL[reply.captured];
+  if (!guards && sq === played.to)
+    return {
+      text: `The ${played.promotion ? 'new ' + piece + ' on' : piece + ' you moved to'} ${sq} has no protection there, and ${reply.san} takes it.`,
+      tag: 'hanging',
+    };
+  if (sq === played.to)
+    return cheaper
+      ? {
+          text: `${reply.san} takes the ${played.promotion ? 'new ' + piece : piece + ' you just moved'}, with a ${NAME[reply.piece]} that is worth less.`,
+          tag: 'hanging',
+        }
+      : null;
+  // The piece must already have stood there: castling and promotion put pieces on new squares.
+  const stood = before.get(sq)?.type === reply.captured && before.get(sq)?.color === me,
+    was = stood && before.attackers(sq, foe).includes(reply.from),
+    guardsBefore = stood ? before.attackers(sq, me) : [];
+  if (!guards && guardsBefore.length === 1 && guardsBefore[0] === played.from)
+    return {
+      text: `Your ${NAME[played.piece]} on ${played.from} was the only piece protecting your ${piece} on ${sq}. Once it moves, ${reply.san} takes the ${piece}.`,
+      tag: 'hanging',
+    };
+  if (!guards && was)
+    return {
+      text: `Your ${piece} on ${sq} was already under attack without protection. ${played.san} leaves it there, and ${reply.san} takes it.`,
+      tag: 'hanging',
+    };
+  if (!guards) {
+    const opened = between(reply.from, sq).includes(played.from);
+    return {
+      text: opened
+        ? `Moving the ${NAME[played.piece]} from ${played.from} opens the line to your ${piece} on ${sq}, which has no protection. ${reply.san} takes it.`
+        : `It leaves your ${piece} on ${sq} without protection, and ${reply.san} takes it.`,
+      tag: 'hanging',
+    };
+  }
+  if (cheaper)
+    return {
+      text: `${was ? `Your ${piece} on ${sq} was already under attack. ` : ''}${reply.san} takes ${was ? 'it' : `your ${piece} on ${sq}`} with a ${NAME[reply.piece]}, which is worth less.`,
+      tag: 'hanging',
+    };
+  return null;
+}
+/** A quiet move whose own piece takes a target later in the line: name that target. */
+function attackText(line, i, whose) {
+  const m = line[i],
+    hit = line.slice(i + 1, i + 7).find((x) => x.color === m.color && x.captured);
+  if (!hit || hit.from !== m.to || VAL[hit.captured] < 3 || m.captured) return '';
+  const c = new Chess(m.fen),
+    t = c.get(hit.to);
+  if (!t || t.color === m.color || t.type !== hit.captured || !c.attackers(hit.to, m.color).includes(m.to)) return '';
+  return `${m.san} attacks ${whose} ${NAME[t.type]} on ${hit.to}`;
+}
+/** How the better move deals with the capture that punished the move played. */
+function rescueText(best, reply, me) {
+  if (!reply?.captured || VAL[reply.captured] < 3) return '';
+  const c = new Chess(best.fen),
+    sq = reply.capSq,
+    piece = NAME[reply.captured];
+  if (best.capSq === reply.from && new Chess(best.before).attackers(sq, other(me)).includes(reply.from))
+    return `${best.san} takes the ${NAME[reply.piece]} that was attacking.`;
+  if (best.from === sq && best.piece === reply.captured && !c.attackers(best.to, other(me)).length)
+    return `${best.san} moves the ${piece} to a square where nothing attacks it.`;
+  const guard = c.attackers(sq, me);
+  if (c.get(sq)?.type === reply.captured && guard.includes(best.to) && !new Chess(best.before).attackers(sq, me).length)
+    return `${best.san} protects the ${piece} on ${sq}.`;
+  return '';
+}
+const balanceText = (n) =>
+  n >= 1 ? 'you come out ahead in material' : n === 0 ? 'the material stays level' : 'it costs about a pawn at most';
+
+/** Bump when wording or rules change: stored mistakes are then explained again from their saved lines. */
+export const EXPLAIN_VERSION = 2;
 
 /**
- * a: {fen, ply, playedUci, before:[lines], after:[lines] (opponent's view), winBefore, winAfter, clock}
+ * a: {fen, ply, playedUci, before:[lines], after:[lines] (opponent's view), winBefore, winAfter, clock, drawn}
+ * drawn: 'repetition' | 'fifty' when the move played ended the game that way.
  * Returns {tags, why[], better[], bestLine, playedLine}
  */
 export function explain(a) {
@@ -206,95 +325,112 @@ export function explain(a) {
 
   // What went wrong with the move played
   const mated = A?.mate > 0,
+    newlyMated = mated && !(B.mate < 0),
     mateBefore = B.mate > 0 ? B.mate : 0,
     stillMating = A?.mate < 0 || played.mate;
   if (played.stale) {
     why.push(`${played.san} is stalemate: the opponent has no legal move, so the game is a draw.`);
     tags.add('stalemate');
-  } else if (mated && !(B.mate < 0)) {
+  } else if (a.drawn === 'repetition') {
+    why.push(`After ${played.san} the same position is on the board for the third time, so the game is a draw.`);
+    tags.add('draw');
+  } else if (a.drawn === 'fifty') {
+    why.push(`${played.san} is the 50th move in a row without a capture or pawn move, so the game is a draw.`);
+    tags.add('draw');
+  } else if (newlyMated) {
     why.push(
       A.mate === 1 && reply?.mate
         ? `It allows ${reply.san}, which is checkmate.`
         : `It allows a forced checkmate in ${A.mate}, starting with ${reply.san}.`,
     );
     tags.add('allowed_mate');
-  } else if (reply && lost.net <= -2) {
-    const mo = motif(playedLine, 1);
-    if (reply.captured && VAL[reply.captured] >= 2) {
-      const c = new Chess(reply.before),
-        sq = reply.capSq,
-        undefended = !c.attackers(sq, me).length,
-        moved = sq === played.to;
-      const what = `${moved ? `the ${NAME[reply.captured]} you just moved to ${sq}` : `your ${NAME[reply.captured]} on ${sq}`}`;
-      why.push(
-        undefended
-          ? `It leaves ${what} undefended, and ${reply.san} takes it.`
-          : `The opponent can play ${reply.san}, taking ${what}.`,
-      );
-      if (undefended || VAL[reply.piece] < VAL[reply.captured]) tags.add('hanging');
-      else tags.add('material');
+  } else if (reply && lost.net <= -2 && swing >= 1) {
+    const reason = reply.captured && VAL[reply.captured] >= 3 ? captureReason(a.fen, played, reply, me) : null,
+      mo = !reason && motif(playedLine, 1),
+      attack = !reason && !mo && attackText(playedLine, 1, 'your');
+    if (reason) {
+      why.push(reason.text);
+      tags.add(reason.tag);
     } else if (mo) {
       why.push(`It allows ${reply.san}: ${motifText(mo, 'your')}.`);
       tags.add(mo.kind === 'fork' ? 'allowed_fork' : 'allowed_pin');
     } else {
-      why.push(`The opponent answers ${reply.san}.`);
+      why.push(attack ? `${attack}.` : `The opponent's best answer is ${reply.san}.`);
       tags.add('material');
     }
-    const s = settledText(lost);
+    const s = settledText(lost),
+      queen = promotionIn(playedLine, lost.end, foe);
     if (s) why.push(`In Stockfish's line, ${s}.`);
+    if (queen) {
+      why.push(
+        `The opponent's pawn also reaches ${queen.to} and becomes a ${NAME[queen.promotion]}.`.replace(
+          s ? '' : ' also',
+          '',
+        ),
+      );
+      tags.add('promotion');
+    }
   } else if (reply && lost.net === -1 && swing >= 1 && settledText(lost)) {
     why.push(`The opponent's best answer is ${reply.san}. In Stockfish's line, ${settledText(lost)}.`);
     tags.add('pawn');
   }
+
   // What the better move does
   if (mateBefore && !stillMating) {
     better.push(best.mate ? `${best.san} is checkmate.` : `${best.san} starts a forced checkmate in ${mateBefore}.`);
     tags.add('missed_mate');
   } else if (best.mate) better.push(`${best.san} is checkmate.`);
   else if (won.net >= 2 && swing >= 2) {
-    const mo = motif(bestLine, 0);
-    if (best.captured && VAL[best.captured] >= 2) {
+    const mo = motif(bestLine, 0),
+      queen = promotionIn(bestLine, won.end, me),
+      attack = attackText(bestLine, 0, 'the');
+    if (best.captured && VAL[best.captured] >= 3) {
       const free = !new Chess(best.before).attackers(best.capSq, foe).length;
       better.push(
-        `${best.san} takes the ${NAME[best.captured]} on ${best.capSq}${free ? ', which is undefended' : ''}.`,
+        `${best.san} takes the ${NAME[best.captured]} on ${best.capSq}${free ? ', which has no protection' : ''}.`,
       );
       tags.add('missed_capture');
     } else if (mo) {
       better.push(`With ${best.san}, ${motifText(mo, 'the')}.`);
       tags.add(mo.kind === 'fork' ? 'missed_fork' : 'missed_pin');
     } else {
-      better.push(`${best.san} wins material in Stockfish's line.`);
+      better.push(attack ? `${attack}.` : `${best.san} wins material in Stockfish's line.`);
       tags.add('missed_material');
     }
     const g = net(won);
-    if (g.won.length)
-      better.push(`In that line you win ${listPieces(g.won)}${g.lost.length ? ` for ${listPieces(g.lost)}` : ''}.`);
-  } else if (lost.net <= -2 && won.net >= -1)
-    better.push(`${best.san} avoids that: in Stockfish's line you don't lose a piece.`);
-  else if (mated && !(B.mate < 0)) better.push(`${best.san} prevents the forced checkmate.`);
-  else if (won.net === 1 && swing >= 1 && net(won).won.length) {
-    better.push(
-      `After ${best.san}, Stockfish's line wins ${listPieces(net(won).won)}${net(won).lost.length ? ` for ${listPieces(net(won).lost)}` : ''}.`,
-    );
+    if (g.won.length) better.push(`In that line you win ${swapText(g.won, g.lost)}.`);
+    if (queen) {
+      better.push(`Your pawn reaches ${queen.to} and becomes a ${NAME[queen.promotion]}.`);
+      tags.add('promotion');
+    }
+  } else if (newlyMated) better.push(`${best.san} prevents the forced checkmate.`);
+  else if (lost.net <= -2 && swing >= 2 && won.settled && won.net >= -1) {
+    const how = rescueText(best, reply, me);
+    if (how) better.push(how);
+    better.push(`In Stockfish's line after ${best.san}, ${balanceText(won.net)}.`);
+  } else if (won.net === 1 && swing >= 1 && net(won).won.length) {
+    better.push(`After ${best.san}, you win ${swapText(net(won).won, net(won).lost)} in Stockfish's line.`);
     tags.add('pawn');
   }
   const promo = playedLine.slice(1, 8).find((m) => m.color === foe && m.promotion);
-  if (!why.length && promo) {
-    why.push(`In Stockfish's line the opponent's pawn reaches ${promo.to} and promotes.`);
+  if (!why.length && promo && !promotionIn(bestLine, 8, foe)) {
+    why.push(`In Stockfish's line the opponent's pawn reaches ${promo.to} and becomes a ${NAME[promo.promotion]}.`);
     tags.add('promotion');
   }
 
   const clear = why.length > 0 || better.length > 0;
   if (!clear)
     why.push(
-      `There is no single simple reason. ${reply ? `The opponent's best answer is ${reply.san}. ` : ''}Play through the line to see how the game goes on.`,
+      `No simple reason could be confirmed here. ${reply ? `Stockfish's answer is ${reply.san}. ` : ''}Step through both lines to compare them.`,
     );
   const phase = phaseOf(a.fen, a.ply);
   if (phase !== 'middlegame') tags.add(phase);
   if (!clear) tags.add('unclear');
   if (a.clock?.low) tags.add('time');
   const vb = verdict(a.winBefore),
-    va = verdict(a.winAfter);
+    va = verdict(a.winAfter),
+    pb = Math.round(a.winBefore),
+    pa = Math.round(a.winAfter);
   return {
     tags: [...tags],
     why,
@@ -303,9 +439,25 @@ export function explain(a) {
     phase,
     verdict:
       vb === va
-        ? `The position was ${vb} and stays ${va}, but your winning chances drop from ${Math.round(a.winBefore)}% to ${Math.round(a.winAfter)}%.`
+        ? `The position was ${vb} and stays ${va}${pb > pa ? `, but your winning chances drop from ${pb}% to ${pa}%` : ''}.`
         : `The position was ${vb}. After ${played.san} it is ${va}.`,
     bestLine,
     playedLine,
   };
+}
+
+/** Explains a stored mistake again from its saved lines, without needing the engine. */
+export function reexplain(d, ply) {
+  const uci = (l) => l.map((m) => m.uci);
+  return explain({
+    fen: d.fen,
+    ply,
+    playedUci: d.played,
+    before: [{ ...d.evalBefore, pv: uci(d.bestLine) }],
+    after: [{ ...d.evalAfter, pv: uci(d.playedLine).slice(1) }],
+    winBefore: d.winBefore,
+    winAfter: d.winAfter,
+    clock: d.clock,
+    drawn: d.drawn,
+  });
 }

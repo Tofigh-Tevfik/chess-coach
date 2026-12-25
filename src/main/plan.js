@@ -10,6 +10,7 @@ export function buildTasks({
   mix = {},
   playedYesterday = false,
   dayIndex = 0,
+  back = false,
 }) {
   const eff = Math.max(5, Math.round(minutes * ease)),
     notes = [];
@@ -46,7 +47,8 @@ export function buildTasks({
       notes.push('Many of your recent mistakes happen in the opening, so there is more opening practice.');
     }
   }
-  if (ease < 1) notes.push('Welcome back! Today is shorter to get you going again. Nothing has piled up.');
+  if (back) notes.push('Welcome back! Today is shorter to get you going again. Nothing has piled up.');
+  else if (ease < 1) notes.push(`Building back up: today is ${eff} of your usual ${minutes} minutes.`);
   const t = [{ type: 'review', target: review, est: review * 2 }];
   if (opening >= 2) t.push({ type: 'opening', target: opening, est: opening });
   t.push({ type: 'puzzles', target: Math.max(3, puzzles), est: Math.max(3, puzzles) });
@@ -62,7 +64,9 @@ const typical = (store) => {
     .sort((a, b) => a - b);
   return d.length ? clamp(Math.ceil(d[Math.floor(d.length / 2)]), 3, 40) : 15;
 };
-const isDone = (t) => t.skipped || t.done >= t.target;
+/** What counts as finished. `cap` is lower than the target when there is not enough to do. */
+const goal = (t) => t.cap ?? t.target;
+const reached = (t) => goal(t) > 0 && t.done >= goal(t);
 
 export class Planner {
   constructor(store) {
@@ -75,52 +79,80 @@ export class Planner {
   save(day, p) {
     this.store.run('INSERT OR REPLACE INTO days VALUES(?,?)', day, JSON.stringify(p));
   }
-  active(p) {
-    return p?.tasks.some((t) => t.done >= t.target);
+  /** 'full' = plan completed, 'some' = at least one task completed, 'none' */
+  state(day) {
+    const p = this.load(day);
+    if (!p?.tasks.some(reached)) return 'none';
+    return p.tasks.every((t) => t.skipped || t.done >= goal(t)) ? 'full' : 'some';
+  }
+  /** Midnight of a day on this PC, in seconds. */
+  startOf(day, plus = 0) {
+    const [y, m, d] = day.split('-').map(Number);
+    return new Date(y, m - 1, d + plus) / 1000;
+  }
+  gamesOn(day) {
+    return this.store.one(
+      'SELECT COUNT(*) n FROM games WHERE end_time>=? AND end_time<?',
+      this.startOf(day),
+      this.startOf(day, 1),
+    ).n;
+  }
+  /** Updates what can change behind the plan's back: games played and mistakes left to review. */
+  live(day, p, isToday) {
+    const s = this.store,
+      old = JSON.stringify(p),
+      g = p.tasks.find((t) => t.type === 'games'),
+      r = p.tasks.find((t) => t.type === 'review');
+    if (g) g.done = this.gamesOn(day);
+    if (r && isToday) {
+      const more = !s.get('firstLoadDone') || s.one('SELECT 1 x FROM games WHERE status=0 LIMIT 1'),
+        left = more ? Infinity : s.one('SELECT COUNT(*) n FROM mistakes WHERE seen=0').n;
+      if (r.done + left < r.target) r.cap = r.done + left;
+      else delete r.cap;
+    }
+    if (JSON.stringify(p) !== old) this.save(day, p);
+    return p;
   }
   today(now = Date.now()) {
     const day = dayKey(now),
-      s = this.store;
-    let p = this.load(day);
-    if (!p) p = this.create(day);
-    const g = p.tasks.find((t) => t.type === 'games');
-    if (g) {
-      const [y, m, d] = day.split('-').map(Number);
-      g.done = s.one(
-        'SELECT COUNT(*) n FROM games WHERE end_time>=? AND end_time<?',
-        new Date(y, m - 1, d) / 1000,
-        new Date(y, m - 1, d + 1) / 1000,
-      ).n;
-      this.save(day, p);
+      p = this.live(day, this.load(day) || this.create(day), true),
+      tasks = p.tasks.filter((t) => goal(t) > 0).map(({ cap, ...t }) => ({ ...t, target: cap ?? t.target }));
+    return { day, tasks, notes: p.notes, complete: tasks.every((t) => t.skipped || t.done >= t.target) };
+  }
+  /** Games that arrive late still count for the day they were played. */
+  recount(now = Date.now()) {
+    const today = dayKey(now);
+    for (let i = 1; i <= 7; i++) {
+      const d = addDays(today, -i),
+        p = this.load(d);
+      if (p) this.live(d, p, false);
     }
-    return { day, ...p, complete: p.tasks.every(isDone) };
   }
   create(day) {
     const s = this.store,
       last = s.one('SELECT day FROM days WHERE day<? ORDER BY day DESC LIMIT 1', day)?.day;
-    let ease = (last && this.load(last).ease) || 1;
+    let ease = (last && this.load(last).ease) || 1,
+      back = false;
     if (last) {
       // Count days since something was last completed; ease off after breaks, build back up afterwards.
       const lastActive = s
-        .all('SELECT day, plan FROM days WHERE day<? ORDER BY day DESC LIMIT 60', day)
-        .find((r) => this.active(JSON.parse(r.plan)))?.day;
+        .all('SELECT day FROM days WHERE day<? ORDER BY day DESC LIMIT 60', day)
+        .find((r) => this.state(r.day) !== 'none')?.day;
       const missed = lastActive ? dayDiff(lastActive, day) - 1 : dayDiff(last, day);
+      back = missed > 0;
       ease = missed >= 7 ? 0.5 : missed >= 2 ? 0.6 : missed === 1 ? 0.8 : Math.min(1, ease + 0.2);
     }
     ease = Math.round(ease * 10) / 10;
     const rec = s.all('SELECT result FROM games ORDER BY end_time DESC LIMIT 5'),
       ms = s.all('SELECT m.tags FROM mistakes m JOIN games g ON g.id=m.game ORDER BY g.end_time DESC LIMIT 45');
-    const yst = addDays(day, -1),
-      pg = s
-        .all('SELECT end_time FROM games ORDER BY end_time DESC LIMIT 20')
-        .some((g) => dayKey(g.end_time * 1000) === yst);
     const p = buildTasks({
       minutes: s.get('minutes', 30),
       ease,
+      back,
       gameMin: typical(s),
       recent: rec.length,
       losses: rec.filter((r) => r.result === 'loss').length,
-      playedYesterday: pg,
+      playedYesterday: this.gamesOn(addDays(day, -1)) > 0,
       dayIndex: dayDiff('2026-01-01', day),
       mix: { opening: ms.length >= 9 ? ms.filter((m) => m.tags.includes('"opening"')).length / ms.length : 0 },
     });
@@ -128,35 +160,30 @@ export class Planner {
     this.save(day, p);
     return p;
   }
-  /** Only replaces today's plan if nothing has been done yet. */
+  /** Only replaces today's plan if nothing has been done or skipped yet. */
   refresh(now = Date.now()) {
     const day = dayKey(now),
       p = this.load(day);
-    if (p && !p.tasks.some((t) => t.type !== 'games' && t.done > 0)) {
-      this.save(day, this.create(day));
-    }
+    if (p && !p.tasks.some((t) => t.skipped || (t.type !== 'games' && t.done > 0))) this.create(day);
+  }
+  change(type, now, fn) {
+    const day = dayKey(now),
+      p = this.load(day) || this.create(day),
+      t = p.tasks.find((t) => t.type === type);
+    if (!t) return;
+    fn(t);
+    this.save(day, p);
   }
   progress(type, amount, now = Date.now()) {
-    const p = this.today(now),
-      t = p.tasks.find((t) => t.type === type);
-    if (t && amount > 0) {
-      t.done = Math.round((t.done + amount) * 100) / 100;
-      this.save(p.day, { tasks: p.tasks, notes: p.notes, ease: p.ease });
-    }
+    if (amount > 0) this.change(type, now, (t) => (t.done = Math.round((t.done + amount) * 100) / 100));
   }
   skip(type, now = Date.now()) {
-    const p = this.today(now),
-      t = p.tasks.find((t) => t.type === type);
-    if (t) {
-      t.skipped = true;
-      this.save(p.day, { tasks: p.tasks, notes: p.notes, ease: p.ease });
-    }
+    this.change(type, now, (t) => (t.skipped = true));
   }
   streak(now = Date.now()) {
-    let d = dayKey(now),
-      n = 0;
-    if (this.active(this.load(d))) n++;
-    for (d = addDays(d, -1); this.active(this.load(d)); d = addDays(d, -1)) n++;
+    const today = dayKey(now);
+    let n = this.state(today) === 'none' ? 0 : 1;
+    for (let d = addDays(today, -1); this.state(d) !== 'none'; d = addDays(d, -1)) n++;
     return n;
   }
 }

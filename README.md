@@ -6,9 +6,9 @@ You enter your chess.com username and how many minutes you have. The app loads y
 
 ## What it does
 
-- **Mistake review.** Up to three mistakes per game. You try to find the better move first, then step through both lines on the board.
+- **Mistake review.** Up to three mistakes per game. You try to find the better move first, then play through both lines on the board.
 - **Puzzles.** About 59,000 Lichess puzzles stored locally, picked near your level and aimed at the mistakes you make. Failed puzzles come back on later days, and so do positions from your own games.
-- **Openings.** One recommendation for White and two for Black, links to free lessons, and a move trainer with spaced repetition.
+- **Openings.** One recommendation for White and two for Black, links to free lessons, a move trainer with spaced repetition, and the exact positions where your own openings go wrong.
 - **Daily plan.** Fits your minutes, ticks itself off, and gets lighter after missed days.
 - **Progress.** Rating, common mistakes, puzzle success and streak.
 
@@ -20,7 +20,7 @@ The app reads only chess.com's public monthly archives, which contain finished g
 
 ## Privacy
 
-Everything is stored in `%APPDATA%\Chess Coach` on your PC. There is no account, no API key and no telemetry. The app contacts chess.com for your public games, and YouTube or Wikibooks when you open a lesson.
+Everything is stored in `%APPDATA%\Chess Coach` on your PC, with one file per player and a daily safety copy. There is no account, no API key and no telemetry. The app contacts chess.com for your public games, and YouTube or Wikibooks when you open a lesson.
 
 ## Build it yourself
 
@@ -43,9 +43,11 @@ The installer is not code-signed, so Windows may warn about an unknown publisher
 | --- | --- |
 | `npm test` | Explanations, planner, spaced repetition, chess.com error handling, bundled data |
 | `node test/analysis.mjs 0 4` | Analysis of saved real games (players 0 to 3, any number of games) |
+| `node test/sentences.mjs 0 25` | Every explanation of saved real games, checked again by separate board code |
 | `node test/real-games.mjs erik,hikaru 4` | Live import, compared with chess.com's own final positions |
 | `node test/links.mjs` | Every lesson link |
 | `node test/e2e.mjs erik` | The real app window, from first launch to restart |
+| `node test/screens.mjs small` | Every screen, offline, in a small window (or `large`), including damaged data |
 
 The saved games are real public games with player names and links removed.
 

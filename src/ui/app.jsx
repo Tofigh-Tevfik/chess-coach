@@ -1,18 +1,18 @@
-import { render } from 'preact';
+import { Component, render } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import 'chessground/assets/chessground.base.css';
-import 'chessground/assets/chessground.brown.css';
 import 'chessground/assets/chessground.cburnett.css';
 import './style.css';
 import { call, TAGS, ago, mins, plural } from './lib.js';
-import { Mistake, PuzzleRun, DrillRun, Msg } from './train.jsx';
+import { Mistake, PuzzleRun, DrillRun, Spot, Msg } from './train.jsx';
+import { Icon } from './icons.jsx';
 import { RatingChart, HBars, WeekBars } from './charts.jsx';
 
 const STEP = {
-  review: { title: 'Review your mistakes', icon: '♞' },
-  opening: { title: 'Practise your opening', icon: '♗' },
-  puzzles: { title: 'Solve puzzles', icon: '♛' },
-  games: { title: 'Play on chess.com', icon: '♟' },
+  review: { title: 'Review your mistakes', icon: 'review' },
+  opening: { title: 'Practise your opening', icon: 'opening' },
+  puzzles: { title: 'Solve puzzles', icon: 'puzzles' },
+  games: { title: 'Play on chess.com', icon: 'play' },
 };
 const goal = (t) =>
   t.type === 'review'
@@ -29,28 +29,38 @@ const got = (t) =>
 const isDone = (t) => t.skipped || t.done >= t.target;
 
 function useHome() {
-  const [h, setH] = useState(null);
+  const [h, setH] = useState(null),
+    [err, setErr] = useState(null);
   const load = () =>
-    call('home')
-      .then(setH)
-      .catch(() => {});
+    call('home').then(
+      (x) => {
+        setErr(null);
+        setH(x);
+      },
+      (e) => setErr(e.message),
+    );
   useEffect(() => {
     load();
-    const off = window.coach.onEvent(load);
-    const t = setInterval(load, 60000);
+    const off = window.coach.onEvent(load),
+      t = setInterval(load, 60000),
+      plan = (e) => setH((x) => x && !x.setup && { ...x, plan: e.detail }); // the timer sends only the plan
+    addEventListener('plan', plan);
     return () => {
       off();
       clearInterval(t);
+      removeEventListener('plan', plan);
     };
   }, []);
-  return [h, setH, load];
+  return { h, setH, load, err };
 }
 
 function Setup({ onDone, initial = {}, onCancel }) {
   const [u, setU] = useState(initial.username || ''),
     [m, setM] = useState(initial.minutes || 30),
     [err, setErr] = useState(''),
-    [busy, setBusy] = useState(false);
+    [busy, setBusy] = useState(false),
+    name = useRef();
+  useEffect(() => name.current.focus(), []);
   const go = async (e) => {
     e.preventDefault();
     if (!u.trim()) return setErr('Please type your chess.com username.');
@@ -70,15 +80,15 @@ function Setup({ onDone, initial = {}, onCancel }) {
         <h1>{onCancel ? 'Change player' : 'Welcome to Chess Coach'}</h1>
         <p class="dim">
           {onCancel
-            ? 'This replaces the games and progress saved for the current player.'
+            ? 'Every player has their own games and progress. Switch back at any time to continue where you left off.'
             : 'Two quick questions and you are ready.'}
         </p>
         <label for="u">Your chess.com username</label>
         <input
           id="u"
+          ref={name}
           value={u}
           onInput={(e) => setU(e.target.value)}
-          autofocus
           autocomplete="off"
           spellcheck={false}
           disabled={busy}
@@ -109,7 +119,7 @@ function Setup({ onDone, initial = {}, onCancel }) {
             </button>
           )}
           <button class="primary" disabled={busy}>
-            {busy ? 'Looking you up…' : 'Get started'}
+            {busy ? 'Looking you up…' : onCancel ? 'Save' : 'Get started'}
           </button>
         </div>
       </form>
@@ -117,18 +127,27 @@ function Setup({ onDone, initial = {}, onCancel }) {
   );
 }
 
+function syncText({ sync: s, games: a, firstLoadDone, engineError }) {
+  if (s.state === 'loading')
+    return firstLoadDone
+      ? 'Checking for new games…'
+      : `Loading your last 50 games…${s.count ? ` ${s.count} so far` : ''}`;
+  const at = s.last ? new Date(s.last).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : null,
+    news = s.added === undefined ? '' : s.added ? `, ${plural(s.added, 'new game')} found` : ', no new games',
+    checked = at && !s.error ? ` · Checked at ${at}${news}` : '';
+  if (!a.total) return firstLoadDone ? `No finished games found yet${checked}` : '';
+  if (a.pending)
+    return `${engineError ? 'Waiting to analyze' : 'Analyzing your games in the background'}: ${a.analysed} of ${a.total} done`;
+  const failed = a.total - a.analysed;
+  return (
+    (failed
+      ? `${a.analysed} of ${a.total} games analyzed, ${failed} could not be read`
+      : `All ${plural(a.total, 'game')} analyzed`) + checked
+  );
+}
 function SyncBar({ h }) {
   const s = h.sync,
     a = h.games;
-  let text;
-  if (s.state === 'loading')
-    text = h.firstLoadDone
-      ? 'Checking for new games…'
-      : `Loading your last 50 games…${s.count ? ` ${s.count} so far` : ''}`;
-  else if (a.pending) text = `Analyzing your games in the background: ${a.analysed} of ${a.total} done`;
-  else if (h.firstLoadDone && !a.total) text = 'No finished games found yet.';
-  else
-    text = `All ${a.total} games analyzed${s.last ? ` · checked ${new Date(s.last).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : ''}`;
   return (
     <div class="sync">
       {s.error && s.state !== 'loading' && (
@@ -137,8 +156,14 @@ function SyncBar({ h }) {
           {a.total > 0 && s.error.code === 'offline' ? ' You can still train with what is already here.' : ''}
         </Msg>
       )}
+      {h.engineError && (
+        <Msg kind="bad">
+          Stockfish, the chess engine, could not start, so new games are not analyzed. Your antivirus may have blocked
+          it. Installing Chess Coach again puts it back, and your progress is kept.
+        </Msg>
+      )}
       <div class="syncrow">
-        <span>{text}</span>
+        <span role="status">{syncText(h)}</span>
         <button onClick={() => call('check')} disabled={s.state === 'loading'}>
           Check now
         </button>
@@ -151,6 +176,20 @@ function SyncBar({ h }) {
     </div>
   );
 }
+const RECOVERED = {
+  backup: 'Your saved data was damaged, so the latest daily copy was put back. Anything after that copy is missing.',
+  fresh: 'Your saved data was damaged and could not be read. Chess Coach started again and is loading your games.',
+};
+/** "Today: 3 mistakes reviewed, 12 puzzles (9 solved), 1 game played" */
+const todayText = (d) =>
+  [
+    d.reviewed && `${plural(d.reviewed, 'mistake')} reviewed`,
+    d.lines && `${plural(d.lines, 'opening line')} practised`,
+    d.puzzles && `${plural(d.puzzles, 'puzzle')} tried, ${d.solved} solved first time`,
+    d.games && `${plural(d.games, 'game')} played`,
+  ]
+    .filter(Boolean)
+    .join(' · ');
 
 function Home({ h, start }) {
   const p = h.plan,
@@ -177,6 +216,7 @@ function Home({ h, start }) {
           </div>
         </div>
       </header>
+      {h.recovered && <Msg kind="bad">{RECOVERED[h.recovered]}</Msg>}
       {p.notes?.map((n) => (
         <Msg key={n}>{n}</Msg>
       ))}
@@ -184,7 +224,7 @@ function Home({ h, start }) {
         {p.tasks.map((t) => (
           <button class={'task' + (isDone(t) ? ' done' : '')} key={t.type} onClick={() => start(t.type)}>
             <span class="tick" aria-hidden="true">
-              {isDone(t) ? '✓' : STEP[t.type].icon}
+              <Icon n={isDone(t) ? 'check' : STEP[t.type].icon} />
             </span>
             <span class="tt">
               <b>{STEP[t.type].title}</b>
@@ -209,6 +249,7 @@ function Home({ h, start }) {
           <small>about {Math.max(1, est)} min left</small>
         </button>
       )}
+      {todayText(h.didToday) && <p class="dim today">Today: {todayText(h.didToday)}</p>}
       {h.firstLoadDone && h.games.total === 0 && !h.sync.error && (
         <Msg>
           No finished games on this chess.com account yet. Play one and it will show up here. Puzzles and openings
@@ -246,7 +287,7 @@ function useTicker(type, on) {
     };
   }, [type, on]);
 }
-function ReviewStep({ h }) {
+function ReviewStep({ h, then }) {
   const [m, setM] = useState(undefined),
     seen = useRef([]);
   const load = async () => {
@@ -264,7 +305,15 @@ function ReviewStep({ h }) {
   if (!m)
     return (
       <div class="center">
-        {h.games.pending || h.sync.state === 'loading' ? (
+        {h.engineError ? (
+          <>
+            <h2>Your games can't be analyzed right now</h2>
+            <p class="dim">
+              Stockfish, the chess engine, could not start. Your antivirus may have blocked it. Install Chess Coach
+              again to put it back; your progress is kept. You can skip this step for now.
+            </p>
+          </>
+        ) : h.games.pending || h.sync.state === 'loading' ? (
           <>
             <div class="spin" />
             <h2>Stockfish is looking at your newest game</h2>
@@ -277,25 +326,32 @@ function ReviewStep({ h }) {
           <>
             <h2>Nothing left to review</h2>
             <p class="dim">
-              {h.games.total
+              {h.games.analysed
                 ? 'You have seen every mistake from your analyzed games. Play a new game to get more.'
                 : 'Play a game on chess.com and your mistakes will show up here.'}
             </p>
+            {then && (
+              <button class="primary" onClick={then.go}>
+                {then.label}
+              </button>
+            )}
           </>
         )}
       </div>
     );
-  return <Mistake key={m.id} m={m} onNext={load} nextLabel="Next mistake" />;
+  return <Mistake key={m.id} m={m} onNext={load} nextLabel="Next mistake" then={then} />;
 }
-function GamesStep({ t }) {
-  const [note, setNote] = useState('');
+function GamesStep({ h, t }) {
+  const s = h.sync;
   useEffect(() => {
     const i = setInterval(() => call('check'), 120000);
     return () => clearInterval(i);
   }, []);
   return (
     <div class="center">
-      <div class="logo">♟</div>
+      <span class="bigicon">
+        <Icon n={t.done >= t.target ? 'check' : 'play'} size={44} />
+      </span>
       <h2>{t.done >= t.target ? 'Games played. Nice!' : `Play ${plural(t.target, 'game')} on chess.com`}</h2>
       <p class="dim">
         Each game is ticked off by itself once it is finished. chess.com can take a few minutes to publish it. Chess
@@ -308,43 +364,33 @@ function GamesStep({ t }) {
         <button class="primary" onClick={() => call('openChess')}>
           Open chess.com
         </button>
-        <button
-          onClick={async () => {
-            setNote('Checking…');
-            await call('check');
-            setNote('Checked. If your game is missing, it may appear in a few minutes.');
-          }}
-        >
+        <button onClick={() => call('check')} disabled={s.state === 'loading'}>
           Check now
         </button>
       </div>
-      {note && <p class="dim">{note}</p>}
+      {s.error && s.state !== 'loading' ? (
+        <Msg kind="bad">{s.error.message}</Msg>
+      ) : (
+        <p class="dim" role="status">
+          {syncText(h)}
+        </p>
+      )}
     </div>
   );
 }
 function Session({ h, first, exit, reload }) {
   const [type, setType] = useState(first),
-    [plan, setPlan] = useState(h.plan);
-  useEffect(() => setPlan(h.plan), [h]);
-  useEffect(() => {
-    const f = (e) => setPlan(e.detail);
-    addEventListener('plan', f);
-    return () => removeEventListener('plan', f);
-  }, []);
-  const t = plan.tasks.find((x) => x.type === type),
-    wasDone = useRef(isDone(t)),
+    plan = h.plan,
+    t = plan.tasks.find((x) => x.type === type), // missing once a new day brings another plan
     next = plan.tasks.find((x) => x.type !== type && !isDone(x));
   useTicker(type, type === 'opening' || type === 'puzzles');
-  const go = () => {
-    if (!next) return exit();
-    wasDone.current = false;
-    setType(next.type);
-  };
+  const go = () => (next ? setType(next.type) : exit());
   const skip = async () => {
     await call('skipTask', { type });
-    reload();
+    await reload();
     go();
   };
+  const then = t && isDone(t) ? { label: next ? `Next: ${STEP[next.type].title}` : 'Finish', go } : null;
   return (
     <div class="session">
       <header class="sbar">
@@ -353,38 +399,66 @@ function Session({ h, first, exit, reload }) {
           {plan.tasks.map((x) => (
             <li key={x.type} class={(x.type === type ? 'cur' : '') + (isDone(x) ? ' ok' : '')}>
               <button onClick={() => setType(x.type)} aria-current={x.type === type ? 'step' : undefined}>
-                {isDone(x) ? '✓ ' : ''}
+                {isDone(x) && <Icon n="check" size={15} />}
                 {STEP[x.type].title}
               </button>
             </li>
           ))}
         </ol>
-        <span class="timer" role="timer">
-          {got(t)}
-        </span>
-        {isDone(t) ? null : <button onClick={skip}>Skip step</button>}
+        {t && (
+          <span class="timer" role="timer">
+            {got(t)}
+          </span>
+        )}
+        {t && !isDone(t) && <button onClick={skip}>Skip step</button>}
       </header>
-      {isDone(t) && (
+      {!t && (
+        <div class="donebar" role="status">
+          <span>There is a new plan for today. You can finish this one first.</span>
+          <button class="primary" onClick={exit}>
+            See today's plan
+          </button>
+        </div>
+      )}
+      {then && type !== 'review' && (
         <div class="donebar" role="status">
           <span>
             {t.skipped && t.done < t.target ? 'Step skipped.' : 'Step complete.'}{' '}
             {type !== 'games' && 'You can keep going, or move on.'}
           </span>
           <button class="primary" onClick={go}>
-            {next ? `Next: ${STEP[next.type].title}` : 'Finish'}
+            {then.label}
           </button>
         </div>
       )}
       <div class="body" key={type}>
         {type === 'review' ? (
-          <ReviewStep h={h} />
+          <ReviewStep h={h} then={then} />
         ) : type === 'opening' ? (
           <DrillRun />
         ) : type === 'puzzles' ? (
           <PuzzleRun />
         ) : (
-          <GamesStep t={t} />
+          t && <GamesStep h={h} t={t} />
         )}
+      </div>
+    </div>
+  );
+}
+/** Free practice from the menu. It counts towards today's plan too. */
+function PuzzleTab({ h }) {
+  useTicker('puzzles', true);
+  const t = h.plan.tasks.find((x) => x.type === 'puzzles');
+  return (
+    <div class="session">
+      <header class="sbar">
+        <b>Puzzle practice</b>
+        <span class="dim">Your level: {h.puzzleLevel}</span>
+        <span class="sp" />
+        {t && <span class="dim">{t.done >= t.target ? "Today's puzzle time is done" : `Today's plan: ${got(t)}`}</span>}
+      </header>
+      <div class="body">
+        <PuzzleRun />
       </div>
     </div>
   );
@@ -417,13 +491,15 @@ function Games({ h }) {
             ← My games
           </button>
           <b>vs {sel.opp}</b>
-          <span class="dim">{sel.opening}</span>
+          <span class="dim name">{sel.opening}</span>
           <span class="sp" />
-          {ms.map((m, k) => (
-            <button key={m.id} aria-pressed={k === i} onClick={() => setI(k)}>
-              Mistake {k + 1}
-            </button>
-          ))}
+          <div class="pick">
+            {ms.map((m, k) => (
+              <button key={m.id} aria-pressed={k === i} onClick={() => setI(k)}>
+                Mistake {k + 1}
+              </button>
+            ))}
+          </div>
           <button onClick={() => call('openChess', { url: sel.url })}>Open on chess.com</button>
         </header>
         <div class="body">
@@ -492,14 +568,28 @@ function Games({ h }) {
   );
 }
 const SLOT = { w: 'When you play White', e4: 'As Black against 1.e4', d4: 'As Black against 1.d4' };
-function Openings() {
+function Openings({ h }) {
   const [o, setO] = useState(null),
     [drill, setDrill] = useState(null),
+    [spot, setSpot] = useState(null),
     [note, setNote] = useState({});
   const load = () => call('openings').then(setO);
   useEffect(() => {
     load();
-  }, []);
+  }, [h.games.total, h.games.analysed]);
+  useTicker('opening', !!drill);
+  if (spot)
+    return (
+      <div class="session">
+        <header class="sbar">
+          <button onClick={() => setSpot(null)}>← Openings</button>
+          <b>Where it goes wrong most often</b>
+        </header>
+        <div class="body">
+          <Spot o={spot} />
+        </div>
+      </div>
+    );
   if (drill)
     return (
       <div class="session">
@@ -630,7 +720,10 @@ function Openings() {
                   {m.worst ? (
                     <>
                       {m.worst.n > 1 ? `${m.worst.n} times` : 'Once'} you played <b>{m.worst.san}</b>. Stockfish prefers{' '}
-                      <b>{m.worst.best}</b>.
+                      <b>{m.worst.best}</b>.{' '}
+                      <button class="link" onClick={() => setSpot(m)}>
+                        Show me
+                      </button>
                     </>
                   ) : (
                     <span class="dim">{m.analysed ? 'No clear opening mistake found' : 'Not analyzed yet'}</span>
@@ -806,21 +899,40 @@ function Settings({ h, setH }) {
   );
 }
 const NAV = [
-  ['home', 'Today', '☀'],
-  ['games', 'My games', '♜'],
-  ['puzzles', 'Puzzles', '♛'],
-  ['openings', 'Openings', '♗'],
-  ['progress', 'Progress', '↗'],
-  ['settings', 'Settings', '⚙'],
+  ['home', 'Today', 'today'],
+  ['games', 'My games', 'games'],
+  ['puzzles', 'Puzzles', 'puzzles'],
+  ['openings', 'Openings', 'openings'],
+  ['progress', 'Progress', 'progress'],
+  ['settings', 'Settings', 'settings'],
 ];
+/** Shown instead of an empty window if a screen ever fails. */
+class Safe extends Component {
+  componentDidCatch(e) {
+    console.error(e);
+    this.setState({ broken: true });
+  }
+  render({ children }, { broken }) {
+    return broken ? <Oops /> : children;
+  }
+}
+const Oops = ({ text = 'Something went wrong on this screen. Your progress is saved.' }) => (
+  <div class="center" role="alert">
+    <h2>Sorry about that</h2>
+    <p>{text}</p>
+    <button class="primary" onClick={() => location.reload()}>
+      Reload
+    </button>
+  </div>
+);
 function App() {
-  const [h, setH, reload] = useHome(),
+  const { h, setH, load: reload, err } = useHome(),
     [tab, setTab] = useState('home'),
     [ses, setSes] = useState(null);
   useEffect(() => {
     if (h) document.documentElement.dataset.theme = h.theme;
   }, [h?.theme]);
-  if (!h) return null;
+  if (!h) return err ? <Oops text={err} /> : null;
   if (h.setup)
     return (
       <Setup
@@ -854,7 +966,7 @@ function App() {
         </div>
         {NAV.map(([k, n, i]) => (
           <button key={k} aria-current={tab === k ? 'page' : undefined} onClick={() => setTab(k)}>
-            <span aria-hidden="true">{i}</span>
+            <Icon n={i} />
             {n}
           </button>
         ))}
@@ -866,17 +978,9 @@ function App() {
         ) : tab === 'games' ? (
           <Games h={h} />
         ) : tab === 'puzzles' ? (
-          <div class="session">
-            <header class="sbar">
-              <b>Puzzle practice</b>
-              <span class="dim">Your level: {h.puzzleLevel}</span>
-            </header>
-            <div class="body">
-              <PuzzleRun />
-            </div>
-          </div>
+          <PuzzleTab h={h} />
         ) : tab === 'openings' ? (
-          <Openings />
+          <Openings h={h} />
         ) : tab === 'progress' ? (
           <Progress h={h} />
         ) : (
@@ -886,4 +990,9 @@ function App() {
     </div>
   );
 }
-render(<App />, document.getElementById('app'));
+render(
+  <Safe>
+    <App />
+  </Safe>,
+  document.getElementById('app'),
+);

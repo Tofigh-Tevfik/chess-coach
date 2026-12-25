@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { Board, play, turnOf } from './board.jsx';
-import { call, themeName, TAGS, ago } from './lib.js';
+import { call, themeName, TAGS, ago, inWords } from './lib.js';
+import { Icon } from './icons.jsx';
 const arrow = (u, brush) => ({ from: u.slice(0, 2), to: u.slice(2, 4), brush });
-const Split = ({ board, children, strip }) => (
+export const Split = ({ board, children, strip }) => (
   <div class="split">
     <div class="left">
       {strip}
@@ -18,47 +19,52 @@ export const Msg = ({ kind, children }) => (
   </div>
 );
 
-/** Steps through a line with buttons, arrow keys or by clicking a move. */
+/** The main button of a finished exercise: takes the focus, so Enter moves on. */
+export function Go(props) {
+  const el = useRef();
+  useEffect(() => el.current.focus({ preventScroll: true }), []);
+  return <button ref={el} class="primary" {...props} />;
+}
+
+/** Steps through a line with buttons, arrow keys or by clicking a move. Another line always starts at its first move. */
 function useLine(line, active) {
-  const [i, setI] = useState(0),
-    [auto, setAuto] = useState(false);
-  useEffect(() => {
-    setI(0);
+  const [at, setAt] = useState({ line, i: 0 }),
+    [auto, setAuto] = useState(false),
+    i = at.line === line ? at.i : 0;
+  const go = (n, l = line) => {
     setAuto(false);
-  }, [line]);
+    setAt({ line: l, i: n });
+  };
+  // Works from the newest position, so fast key presses are never lost.
+  const step = (d) => {
+    setAuto(false);
+    setAt((p) => ({ line, i: Math.max(0, Math.min(line.length, (p.line === line ? p.i : 0) + d)) }));
+  };
+  useEffect(() => setAuto(false), [line]);
   useEffect(() => {
     if (!auto) return;
-    if (i >= line.length) {
-      setAuto(false);
-      return;
-    }
-    const t = setTimeout(() => setI(i + 1), i ? 1100 : 400);
+    if (i >= line.length) return setAuto(false);
+    const t = setTimeout(() => setAt({ line, i: i + 1 }), i ? 1100 : 400);
     return () => clearTimeout(t);
-  }, [auto, i]);
-  useEffect(() => {
+  }, [auto, i, line]);
+  // A layout effect, so the keys always act on the line that is on screen.
+  useLayoutEffect(() => {
     if (!active) return;
     const h = (e) => {
-      if (e.key === 'ArrowRight') setI((x) => Math.min(line.length, x + 1));
-      if (e.key === 'ArrowLeft') {
-        setAuto(false);
-        setI((x) => Math.max(0, x - 1));
-      }
+      if (e.key === 'ArrowRight') step(1);
+      if (e.key === 'ArrowLeft') step(-1);
     };
     addEventListener('keydown', h);
     return () => removeEventListener('keydown', h);
   }, [line, active]);
-  return {
-    i,
-    setI: (x) => {
-      setAuto(false);
-      setI(x);
-    },
-    auto,
-    setAuto,
+  const play = () => {
+    if (!auto && i >= line.length) setAt({ line, i: 0 });
+    setAuto(!auto);
   };
+  return { i, go, step, auto, play };
 }
 
-export function Mistake({ m, onNext, nextLabel = 'Next', startRevealed }) {
+export function Mistake({ m, onNext, nextLabel = 'Next', then, onReviewed, startRevealed }) {
   const [phase, setPhase] = useState(startRevealed ? 'show' : 'try'),
     [msg, setMsg] = useState(null),
     [busy, setBusy] = useState(false),
@@ -66,14 +72,19 @@ export function Mistake({ m, onNext, nextLabel = 'Next', startRevealed }) {
     [nonce, setNonce] = useState(0),
     [hint, setHint] = useState(false),
     clean = useRef(true);
-  const [tmp, setTmp] = useState(null); // position shown while a try is being checked
+  const [off, setOff] = useState(''), // note shown when a move leaves the line
+    [tmp, setTmp] = useState(null); // position shown while a try is being checked
   const line = tab === 'played' ? m.playedLine : m.bestLine,
     L = useLine(line, phase === 'show');
   const reveal = (solved) => {
     setTmp(null);
     setPhase('show');
     setTab(solved ? 'best' : 'played');
-    if (!startRevealed) call('reviewed', { id: m.id, solved: solved && clean.current });
+    if (!startRevealed)
+      call('reviewed', { id: m.id, solved: solved && clean.current }).then(
+        () => onReviewed?.(m.id),
+        () => {},
+      );
   };
   const tryIt = async (uci) => {
     setBusy(true);
@@ -110,6 +121,19 @@ export function Mistake({ m, onNext, nextLabel = 'Next', startRevealed }) {
       setBusy(false);
     }
   };
+  /** In the explanation, the line itself can be played on the board. */
+  const follow = (uci) => {
+    const other = tab === 'played' ? 'best' : 'played';
+    if (uci === line[L.i].uci) L.go(L.i + 1);
+    else if (!L.i && uci === m[other]) {
+      setTab(other);
+      L.go(1, other === 'best' ? m.bestLine : m.playedLine);
+    } else {
+      setNonce((n) => n + 1);
+      setOff(`Stockfish's line continues with ${line[L.i].san} (${inWords(line[L.i])}).`);
+    }
+  };
+  useEffect(() => setOff(''), [L.i, tab]);
   let fen = m.fen,
     last = m.prev,
     shapes = [];
@@ -140,7 +164,7 @@ export function Mistake({ m, onNext, nextLabel = 'Next', startRevealed }) {
           last={last}
           shapes={shapes}
           nonce={nonce}
-          onMove={phase === 'try' && !busy && !tmp ? tryIt : null}
+          onMove={phase === 'try' ? (busy || tmp ? null : tryIt) : L.i < line.length && !L.auto ? follow : null}
         />
       }
       strip={
@@ -158,7 +182,7 @@ export function Mistake({ m, onNext, nextLabel = 'Next', startRevealed }) {
         <>
           <h2>Can you find a better move?</h2>
           <p>
-            In the game you played <b>{m.playedSan}</b> (red arrow). {m.verdict}
+            In the game you played <b>{m.playedSan}</b>, {inWords(m.playedLine[0])} (red arrow). {m.verdict}
           </p>
           {msg && <Msg kind={msg.kind}>{msg.t}</Msg>}
           {busy && <Msg>Checking your move…</Msg>}
@@ -188,6 +212,7 @@ export function Mistake({ m, onNext, nextLabel = 'Next', startRevealed }) {
                 You played
               </span>
               <b>{m.playedSan}</b>
+              <span class="dim">{inWords(m.playedLine[0])}</span>
             </div>
             <div>
               <span class="lab">
@@ -195,6 +220,7 @@ export function Mistake({ m, onNext, nextLabel = 'Next', startRevealed }) {
                 Better
               </span>
               <b>{m.bestSan}</b>
+              <span class="dim">{inWords(m.bestLine[0])}</span>
             </div>
           </div>
           <p>{m.verdict}</p>
@@ -214,31 +240,41 @@ export function Mistake({ m, onNext, nextLabel = 'Next', startRevealed }) {
           </div>
           <div class="line">
             {line.map((x, k) => (
-              <button key={k} class={L.i === k + 1 ? 'on' : ''} onClick={() => L.setI(k + 1)}>
+              <button key={k} class={L.i === k + 1 ? 'on' : ''} onClick={() => L.go(k + 1)}>
                 {num(k) && <span class="dim">{num(k)} </span>}
                 {x.san}
               </button>
             ))}
           </div>
           <div class="row">
-            <button aria-label="Back to start" onClick={() => L.setI(0)}>
-              ⏮
-            </button>
-            <button aria-label="Previous move" onClick={() => L.setI(Math.max(0, L.i - 1))}>
-              ◀
+            <button class="ic" aria-label="Back to start" title="Back to start" onClick={() => L.go(0)} disabled={!L.i}>
+              <Icon n="first" />
             </button>
             <button
-              onClick={() => {
-                if (L.i >= line.length) L.setI(0);
-                L.setAuto(!L.auto);
-              }}
+              class="ic"
+              aria-label="Previous move"
+              title="Previous move"
+              onClick={() => L.step(-1)}
+              disabled={!L.i}
             >
-              {L.auto ? 'Pause' : 'Play'}
+              <Icon n="prev" />
             </button>
-            <button aria-label="Next move" onClick={() => L.setI(Math.min(line.length, L.i + 1))}>
-              ▶
+            <button class="playb" onClick={L.play}>
+              {L.auto ? 'Pause' : 'Play the line'}
+            </button>
+            <button
+              class="ic"
+              aria-label="Next move"
+              title="Next move"
+              onClick={() => L.step(1)}
+              disabled={L.i >= line.length}
+            >
+              <Icon n="next" />
             </button>
           </div>
+          <p class="fine" role="status">
+            {off || 'Drag the pieces, or use the buttons or arrow keys, to play the line.'}
+          </p>
           <div class="tags">
             {m.tags
               .filter((t) => TAGS[t])
@@ -249,11 +285,16 @@ export function Mistake({ m, onNext, nextLabel = 'Next', startRevealed }) {
               ))}
             <span class="chip dimchip">Lines by Stockfish</span>
           </div>
-          {onNext && (
-            <button class="primary" onClick={onNext}>
-              {nextLabel}
-            </button>
-          )}
+          <div class="row">
+            {then ? (
+              <>
+                <Go onClick={then.go}>{then.label}</Go>
+                {onNext && <button onClick={onNext}>One more mistake</button>}
+              </>
+            ) : (
+              onNext && <Go onClick={onNext}>{nextLabel}</Go>
+            )}
+          </div>
         </>
       )}
     </Split>
@@ -266,7 +307,7 @@ const fmt = (s) =>
       ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
       : `${s}s`;
 
-export function PuzzleRun({ onAnswered }) {
+export function PuzzleRun() {
   const [p, setP] = useState(undefined),
     [st, setSt] = useState(null),
     [msg, setMsg] = useState(null),
@@ -306,7 +347,7 @@ export function PuzzleRun({ onAnswered }) {
   const report = (ok) => {
     if (sent.current) return;
     sent.current = true;
-    call('puzzleAnswer', { kind: p.kind, id: p.id, ok }).then((r) => onAnswered?.(ok, r));
+    call('puzzleAnswer', { kind: p.kind, id: p.id, ok }).catch(() => {});
   };
   const finish = (ok) => {
     report(ok);
@@ -416,9 +457,7 @@ export function PuzzleRun({ onAnswered }) {
                 </span>
               ))}
           </div>
-          <button class="primary" autofocus onClick={load}>
-            Next puzzle
-          </button>
+          <Go onClick={load}>Next puzzle</Go>
           {p.url && (
             <p>
               <button class="link" onClick={() => call('openPuzzle', { url: p.url })}>
@@ -432,7 +471,7 @@ export function PuzzleRun({ onAnswered }) {
   );
 }
 
-export function DrillRun({ rep, first, onLine }) {
+export function DrillRun({ rep, first }) {
   const [d, setD] = useState(undefined),
     [st, setSt] = useState(null),
     [msg, setMsg] = useState(null),
@@ -494,7 +533,6 @@ export function DrillRun({ rep, first, onLine }) {
       else {
         const ok = errs.current === 0;
         call('drillAnswer', { id: d.id, ok });
-        onLine?.(ok);
         setMsg(
           ok
             ? { kind: 'good', t: 'Perfect. You will see this line again after a longer break.' }
@@ -540,9 +578,9 @@ export function DrillRun({ rep, first, onLine }) {
       </div>
       {msg && <Msg kind={msg.kind}>{msg.t}</Msg>}
       {st.done ? (
-        <button class="primary" onClick={() => (st.guided ? begin(d, false) : load())}>
+        <Go key={String(st.guided)} onClick={() => (st.guided ? begin(d, false) : load())}>
           {st.guided ? 'Play from memory' : 'Next line'}
-        </button>
+        </Go>
       ) : (
         !st.guided && (
           <div class="row">
@@ -566,5 +604,43 @@ import { Chess } from 'chess.js';
 const sanPlay = (fen, san) => {
   const c = new Chess(fen),
     m = c.move(san);
-  return { fen: c.fen(), uci: m.from + m.to + (m.promotion || '') };
+  return { fen: c.fen(), uci: m.from + m.to + (m.promotion || ''), move: m };
 };
+
+/** The opening position where the user goes wrong most often. */
+export function Spot({ o }) {
+  const w = o.worst,
+    side = turnOf(w.fen),
+    [bad, good] = [w.san, w.best].map((s) => sanPlay(w.fen, s));
+  return (
+    <Split board={<Board fen={w.fen} side={side} shapes={[arrow(bad.uci, 'red'), arrow(good.uci, 'green')]} />}>
+      <h2>{o.name}</h2>
+      <p class="dim">
+        You are {sideName(side)}.{' '}
+        {w.n > 1 ? `You played the same move here in ${w.n} games.` : 'This happened in one of your games.'}
+      </p>
+      <div class="moves2">
+        <div>
+          <span class="lab">
+            <i class="dot red" />
+            You played
+          </span>
+          <b>{w.san}</b>
+          <span class="dim">{inWords(bad.move)}</span>
+        </div>
+        <div>
+          <span class="lab">
+            <i class="dot green" />
+            Stockfish prefers
+          </span>
+          <b>{w.best}</b>
+          <span class="dim">{inWords(good.move)}</span>
+        </div>
+      </div>
+      <p>
+        {w.n > 1 ? 'On average it' : 'It'} lowered your winning chances by {w.loss} percentage points, by Stockfish's
+        count.
+      </p>
+    </Split>
+  );
+}

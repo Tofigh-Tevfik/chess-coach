@@ -23,6 +23,7 @@ export const TAGS = {
   time: 'Time trouble',
   promotion: 'Pawn promotion',
   stalemate: 'Stalemate',
+  draw: 'Drawn game',
 };
 const T = {
   mateIn1: 'Mate in 1',
@@ -80,3 +81,11 @@ export const mins = (m) => {
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
 };
 export const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+const NAME = { p: 'pawn', n: 'knight', b: 'bishop', r: 'rook', q: 'queen', k: 'king' };
+/** A move in words for people who don't read notation: "knight takes bishop on h3, check". */
+export const inWords = (m) => {
+  const end = m.san.endsWith('#') ? ', checkmate' : m.san.endsWith('+') ? ', check' : '';
+  if (m.san.startsWith('O-O')) return (m.san.startsWith('O-O-O') ? 'castle queenside' : 'castle kingside') + end;
+  const what = m.captured ? `${NAME[m.piece]} takes ${NAME[m.captured]} on ${m.to}` : `${NAME[m.piece]} to ${m.to}`;
+  return what + (m.promotion ? `, becomes a ${NAME[m.promotion]}` : '') + end;
+};

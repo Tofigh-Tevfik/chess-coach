@@ -32,9 +32,13 @@ export async function analyseGame(engine, game, { quick = 70000, deep = 450000, 
     pos.at(-1).san = m.san;
     pos.push({ fen: c.fen() });
   }
+  // Repetition and the 50-move rule depend on the whole game, which a single position cannot show.
+  const drawn = c.isThreefoldRepetition() ? 'repetition' : c.isDrawByFiftyMoves() ? 'fifty' : null;
+  if (drawn && game.result === 'draw') pos.at(-1).drawn = drawn;
+  const over = (p) => terminal(p.fen) || (p.drawn ? { cp: 0, pv: [] } : null);
   for (const p of pos) {
     if (shouldStop?.()) return null;
-    p.ev = terminal(p.fen) || (await engine.analyse(p.fen, { nodes: quick }))[0];
+    p.ev = over(p) || (await engine.analyse(p.fen, { nodes: quick }))[0];
   }
   const cand = [],
     oerr = [];
@@ -65,7 +69,7 @@ export async function analyseGame(engine, game, { quick = 70000, deep = 450000, 
     const p = pos[i],
       q = pos[i + 1];
     const before = await engine.analyse(p.fen, { nodes: deep, multipv: 3 });
-    const t = terminal(q.fen),
+    const t = over(q),
       after = t ? [t] : await engine.analyse(q.fen, { nodes: deep });
     const wb = winPct(before[0]),
       wa = 100 - winPct(after[0]);
@@ -73,7 +77,17 @@ export async function analyseGame(engine, game, { quick = 70000, deep = 450000, 
     const loss = Math.max(wb - wa, missedMate ? 12 : 0);
     if (loss < 7 || before[0].pv[0] === p.uci) continue;
     const clock = lowClock(game, i);
-    const x = explain({ fen: p.fen, ply: i, playedUci: p.uci, before, after, winBefore: wb, winAfter: wa, clock });
+    const x = explain({
+      fen: p.fen,
+      ply: i,
+      playedUci: p.uci,
+      before,
+      after,
+      winBefore: wb,
+      winAfter: wa,
+      clock,
+      drawn: q.drawn,
+    });
     const second = before[1] ? winPct(before[1]) : 0;
     const okMoves = before
       .filter((l) => wb - winPct(l) <= 4 && !(before[0].mate > 0 && !(l.mate > 0)))
@@ -96,6 +110,7 @@ export async function analyseGame(engine, game, { quick = 70000, deep = 450000, 
         evalAfter: { cp: after[0].cp, mate: after[0].mate },
         only: wb - second >= 12 && okMoves.length === 1,
         clock,
+        drawn: q.drawn,
         moveNo: Math.floor(i / 2) + 1,
         ...x,
         tags: undefined,
