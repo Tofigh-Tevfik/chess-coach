@@ -1,0 +1,7 @@
+node_modules/
+dist/
+release/
+.tools/
+*.log
+# Over GitHub's file size limit. "npm run engine" downloads it.
+resources/engine/stockfish.exe

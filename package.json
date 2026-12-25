@@ -1,0 +1,66 @@
+{
+  "name": "chess-coach",
+  "productName": "Chess Coach",
+  "version": "1.0.0",
+  "description": "Your personal chess coach",
+  "author": "Chess Coach",
+  "license": "GPL-3.0-or-later",
+  "private": true,
+  "type": "module",
+  "main": "src/main/main.js",
+  "dependencies": {
+    "chess.js": "^1.4.0"
+  },
+  "devDependencies": {
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
+    "playwright-core": "^1.66.1",
+    "preact": "^11.3.0",
+    "chessground": "^9.2.1"
+  },
+  "scripts": {
+    "engine": "node scripts/fetch-engine.mjs",
+    "ui": "node scripts/build-ui.mjs",
+    "start": "npm run engine && npm run ui && electron .",
+    "test": "node test/facts.mjs && node test/logic.mjs",
+    "dist": "npm run engine && npm run ui && electron-builder --win nsis"
+  },
+  "build": {
+    "appId": "local.chesscoach.app",
+    "productName": "Chess Coach",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "src/main/**",
+      "dist/**",
+      "build/icon.ico",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "resources",
+        "to": "data"
+      }
+    ],
+    "electronLanguages": [
+      "en-US",
+      "en-GB"
+    ],
+    "win": {
+      "target": "nsis",
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "createDesktopShortcut": "always",
+      "createStartMenuShortcut": true,
+      "runAfterFinish": true,
+      "shortcutName": "Chess Coach",
+      "artifactName": "Chess Coach Setup.${ext}"
+    }
+  }
+}
